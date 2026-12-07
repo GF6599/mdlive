@@ -38,10 +38,15 @@ impl Server {
     }
 
     fn get(&self, target: &str) -> (String, String) {
+        self.get_as(target, "localhost")
+    }
+
+    fn get_as(&self, target: &str, host: &str) -> (String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         write!(
             stream,
-            "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            "GET {target} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+            self.port
         )
         .unwrap();
         let mut response = String::new();
@@ -114,6 +119,50 @@ fn forbids_scripts_in_the_page() {
         .unwrap_or_else(|| panic!("no policy in {head}"));
     assert!(policy.contains("default-src 'none'"), "{policy}");
     assert!(!policy.contains("script-src"), "{policy}");
+    // And: the directives that `default-src` does not govern are closed too
+    for directive in [
+        "form-action 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(policy.contains(directive), "{directive}: {policy}");
+    }
+}
+
+/// Answers a browser that reached the server by an address or a local name, and refuses one that
+/// came by any other domain name.
+///
+/// Why it matters: a web page on the internet can point its own domain at the address of this
+/// machine, a DNS rebinding, and its script could then read the served file.
+#[test]
+fn refuses_a_browser_that_came_by_another_domain_name() {
+    // Given: a server for a Markdown file
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Private notes\n").unwrap();
+    let server = Server::start(&file);
+
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "192.168.1.20",
+        "[::1]",
+        "studio.local",
+    ] {
+        // When: the browser came by an address or a local name
+        let (head, body) = server.get_as("/", host);
+        // Then: it gets the page
+        assert!(head.starts_with("HTTP/1.1 200"), "{host}: {head}");
+        assert!(body.contains("Private notes"), "{host}: {body}");
+    }
+
+    for host in ["rebind.example", "192.168.1.20.nip.io", "localhost.example"] {
+        // When: the browser came by another domain name
+        let (head, body) = server.get_as("/", host);
+        // Then: it is refused and sees nothing of the file
+        assert!(head.starts_with("HTTP/1.1 403"), "{host}: {head}");
+        assert!(!body.contains("Private notes"), "{host}: {body}");
+    }
 }
 
 /// Answers 404 for every path but `/`, so the server shows only the file it was given.
