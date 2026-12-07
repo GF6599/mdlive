@@ -44,17 +44,22 @@ impl Server {
     }
 
     fn get_as(&self, target: &str, host: &str) -> (String, String) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        self.try_get_as(target, host).unwrap()
+    }
+
+    fn try_get_as(&self, target: &str, host: &str) -> io::Result<(String, String)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
         write!(
             stream,
             "GET {target} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
             self.port
-        )
-        .unwrap();
+        )?;
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        (head.to_owned(), body.to_owned())
+        stream.read_to_string(&mut response)?;
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| io::Error::other(format!("no head in {response:?}")))?;
+        Ok((head.to_owned(), body.to_owned()))
     }
 }
 
@@ -235,18 +240,26 @@ fn keeps_serving_when_its_output_is_closed() {
         .spawn()
         .unwrap();
     let mut server = Server { child, port };
+
+    // Then: it answers with the page once it listens
+    // One accepted connection on this port does not prove that this server listens, so only the
+    // page itself counts.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    let head = loop {
+        if let Ok((head, body)) = server.try_get_as("/", "localhost")
+            && body.contains("Still here")
+        {
+            break head;
+        }
         assert!(
             server.child.try_wait().unwrap().is_none(),
             "the server ended"
         );
-        assert!(Instant::now() < deadline, "the server never listened");
+        assert!(
+            Instant::now() < deadline,
+            "the server never answered with the page"
+        );
         thread::sleep(Duration::from_millis(20));
-    }
-
-    // Then: it still answers with the page
-    let (head, body) = server.get("/");
+    };
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(body.contains("Still here"), "{body}");
 }
