@@ -263,3 +263,32 @@ fn keeps_serving_when_its_output_is_closed() {
     };
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
+
+/// Answers a request that is not HTTP with 400, and goes on serving the next browser.
+///
+/// Why it matters: anything on the network can connect and send bytes, and one bad request must
+/// not end the server for everybody else.
+#[test]
+fn answers_a_malformed_request_and_goes_on_serving() {
+    // Given: a server for a Markdown file
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Still served\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: a client sends bytes that are not an HTTP request
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .write_all(b"\x16\x03\x01 not http at all\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    // Then: it gets 400
+    assert!(response.starts_with("HTTP/1.1 400"), "{response:?}");
+
+    // When: a browser asks for the page after that
+    let (head, body) = server.get("/");
+    // Then: it still gets the page
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("Still served"), "{body}");
+}
