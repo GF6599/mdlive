@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 use pulldown_cmark::{Parser, html};
@@ -12,7 +13,10 @@ use crate::document::markdown_options;
 pub const DEFAULT_PORT: u16 = 4747;
 
 /// Forbids every script, so raw HTML in a Markdown file cannot run code in the reader's browser.
-const PAGE_POLICY: &str = "default-src 'none'";
+/// `default-src` does not govern the last three directives, so each closes on its own: a raw
+/// form that posts to another site, a `<base>` that moves every link, and a frame on another site.
+const PAGE_POLICY: &str =
+    "default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// `announce` receives the bound port once the socket listens, which differs from `port` when
 /// `port` is 0.
@@ -36,6 +40,9 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
 }
 
 fn answer(request: Request, file: &Path, title: &str) -> io::Result<()> {
+    if !came_by_local_name(&request) {
+        return request.respond(Response::from_string("Forbidden").with_status_code(403));
+    }
     if *request.method() != Method::Get || request.url() != "/" {
         return request.respond(Response::from_string("Not found").with_status_code(404));
     }
@@ -49,6 +56,27 @@ fn answer(request: Request, file: &Path, title: &str) -> io::Result<()> {
             eprintln!("mdlive: cannot read {}: {error}", file.display());
             request.respond(Response::from_string("Cannot read the file").with_status_code(500))
         }
+    }
+}
+
+/// Admits a browser that reached the server by an IP address, `localhost` or an mDNS `.local`
+/// name. A DNS rebinding arrives under a domain name its attacker controls, which none of these
+/// is.
+fn came_by_local_name(request: &Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Host"))
+        .is_some_and(|header| {
+            let name = host_name(header.value.as_str()).to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".local") || name.parse::<IpAddr>().is_ok()
+        })
+}
+
+fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
     }
 }
 
