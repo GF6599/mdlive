@@ -5,7 +5,7 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulldown_cmark::{Parser, html};
 use pulldown_cmark_escape::escape_html;
@@ -66,9 +66,8 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
 }
 
 fn answer(mut stream: TcpStream, file: &Path, title: &str) -> io::Result<()> {
-    stream.set_read_timeout(Some(STALL_TIMEOUT))?;
     stream.set_write_timeout(Some(STALL_TIMEOUT))?;
-    let Some(head) = read_head(&mut stream)? else {
+    let Some(head) = read_head(&mut stream, Instant::now() + STALL_TIMEOUT)? else {
         return Ok(());
     };
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -109,12 +108,19 @@ fn answer(mut stream: TcpStream, file: &Path, title: &str) -> io::Result<()> {
     }
 }
 
-/// Reads up to the blank line that ends a request head. `None` means the client closed or fell
-/// silent first, which leaves nobody to answer.
-fn read_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+/// Reads up to the blank line that ends a request head. `None` means the client closed, fell
+/// silent or ran past the deadline first, which leaves nobody to answer.
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
     let mut head = Vec::new();
     let mut chunk = [0; 2048];
     while head.len() < MAX_HEAD_BYTES {
+        // A timeout per read restarts with each byte, so the time left to the deadline is the
+        // timeout of the next read.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        stream.set_read_timeout(Some(left))?;
         let read = match stream.read(&mut chunk) {
             Ok(0) => return Ok(None),
             Ok(read) => read,
@@ -194,4 +200,53 @@ fn page(title: &str, markdown: &str) -> String {
 /// on one.
 fn log(message: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr(), "mdlive: {message}");
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::read_head;
+
+    /// A client that sends its request head one byte at a time is cut off at the deadline.
+    ///
+    /// Why it matters: each byte would restart a timeout per read, so a few slow clients could
+    /// hold every file descriptor of the server for hours.
+    #[test]
+    fn cuts_off_a_request_head_that_arrives_too_slowly() {
+        // Given: a client that sends a byte every 50 ms for two seconds and never ends its head
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..40 {
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        // When: the server reads the head with 300 ms to go
+        let started = Instant::now();
+        let head = read_head(&mut stream, started + Duration::from_millis(300)).unwrap();
+
+        // Then: it gives up near the deadline, with nothing to answer
+        assert!(head.is_none(), "{head:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(stream);
+        client.join().unwrap();
+    }
 }
