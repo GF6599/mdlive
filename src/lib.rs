@@ -21,6 +21,7 @@ pub mod theme;
 mod tree;
 mod video;
 mod watch;
+mod web;
 mod which_key;
 mod wrap;
 
@@ -53,6 +54,7 @@ use crate::theme::Palette;
 use crate::tree::{Tree, root_of};
 pub use crate::video::find_ffmpeg;
 pub use crate::watch::{FileWatch, OpenFileWatch, watch_file};
+pub use crate::web::{DEFAULT_PORT, serve};
 use crate::which_key::Popup;
 
 /// Beyond this width a line of prose gets too long to read, so wider screens centre the text.
