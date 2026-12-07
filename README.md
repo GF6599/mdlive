@@ -63,6 +63,17 @@ A relative path, such as `img/plot.png` or `../shared/plot.png`, starts at the f
 
 A path from the root, such as `/diagrams/plot.svg`, is found the way a docs site serves it. mdlive first tries the path as it stands on disk. Then it looks in `public/`, in `static/` and in the folder itself, starting at the folder of the page and going up one folder at a time. It stops at the root of the git repository, so it never takes a picture from another project.
 
+### Read it on another device
+
+```sh
+mdlive --serve README.md              # on port 4747
+mdlive --serve --port 8080 README.md  # on another port
+```
+
+`--serve` shows the file as a web page instead of in the terminal. It prints an address such as `http://192.168.1.20:4747/`, which a phone or another computer on the same network can open. Reload the page to see the last save. Stop the server with `Ctrl-C`.
+
+The server listens on every network interface and asks for no password. So every device on the network can read the file while it runs, which on a shared or public Wi-Fi includes strangers. It answers only for the file itself, at `/`, and every other path gets `404`. The page runs no script, so a `<script>` tag in the Markdown does nothing in the browser.
+
 ### Settings
 
 mdlive reads `~/.config/mdlive/config.toml`, or `$XDG_CONFIG_HOME/mdlive/config.toml` when that variable is set. The file is optional, and it takes one key:
