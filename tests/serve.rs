@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,26 @@ struct Server {
 
 impl Server {
     fn start(file: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mdlive"))
-            .args(["--serve", "--port", "0"])
-            .arg(file)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mdlive"));
+        command.args(["--serve", "--port", "0"]).arg(file);
+        Self::spawn(command.stderr(Stdio::null()))
+    }
+
+    /// Runs the server under a limit of open file descriptors, with its stderr on a pipe.
+    fn start_with_descriptor_limit(file: &Path, limit: u32) -> (Self, BufReader<ChildStderr>) {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"ulimit -n "$1" && exec "$0" --serve --port 0 "$2""#])
+            .arg(env!("CARGO_BIN_EXE_mdlive"))
+            .arg(limit.to_string())
+            .arg(file);
+        let mut server = Self::spawn(command.stderr(Stdio::piped()));
+        let stderr = server.child.stderr.take().unwrap();
+        (server, BufReader::new(stderr))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
         let address = line
@@ -291,4 +304,42 @@ fn answers_a_malformed_request_and_goes_on_serving() {
     // Then: it still gets the page
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(body.contains("Still served"), "{body}");
+}
+
+/// Serves again once file descriptors free up, after a flood of connections used them all.
+///
+/// Why it matters: a browser on the network that opens connections until the process runs out of
+/// descriptors must cost a short wait, not end the server for everybody.
+#[test]
+fn serves_again_after_running_out_of_file_descriptors() {
+    // Given: a server that may hold only a few open files
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Back again\n").unwrap();
+    let (server, mut stderr) = Server::start_with_descriptor_limit(&file, 16);
+
+    // When: clients hold more connections open than it has descriptors for
+    let flood: Vec<TcpStream> = (0..32)
+        .map(|_| TcpStream::connect(("127.0.0.1", server.port)).unwrap())
+        .collect();
+    let mut line = String::new();
+    while !line.contains("cannot accept a connection") {
+        line.clear();
+        assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "the server ended");
+    }
+    // And: they close them again
+    drop(flood);
+
+    // Then: it answers with the page again
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let head = loop {
+        if let Ok((head, body)) = server.try_get_as("/", "localhost")
+            && body.contains("Back again")
+        {
+            break head;
+        }
+        assert!(Instant::now() < deadline, "the server never answered again");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
