@@ -1,10 +1,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Runs `mdlive --serve` and kills it when the test ends, pass or fail.
 struct Server {
@@ -203,4 +205,48 @@ fn refuses_to_serve_a_folder() {
         message.contains("--serve takes a Markdown file"),
         "{message}"
     );
+}
+
+/// Keeps serving when nothing reads its output any more.
+///
+/// Why it matters: `mdlive --serve doc.md | head -1`, or a terminal that closes, made the first
+/// print fail, and the server died with the reader's connections still open.
+#[test]
+fn keeps_serving_when_its_output_is_closed() {
+    // Given: a free port, and output pipes that nobody reads
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Still here\n").unwrap();
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (reader, writer) = io::pipe().unwrap();
+    let (error_reader, error_writer) = io::pipe().unwrap();
+    drop((reader, error_reader));
+
+    // When: mdlive serves the file with those pipes as its output
+    let child = Command::new(env!("CARGO_BIN_EXE_mdlive"))
+        .args(["--serve", "--port", &port.to_string()])
+        .arg(&file)
+        .stdout(writer)
+        .stderr(error_writer)
+        .spawn()
+        .unwrap();
+    let mut server = Server { child, port };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            server.child.try_wait().unwrap().is_none(),
+            "the server ended"
+        );
+        assert!(Instant::now() < deadline, "the server never listened");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Then: it still answers with the page
+    let (head, body) = server.get("/");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("Still here"), "{body}");
 }
