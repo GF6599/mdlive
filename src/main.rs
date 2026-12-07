@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::io::{Write, stdout};
+use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -12,7 +14,9 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, window_size,
 };
 use mdlive::config::{self, Config};
-use mdlive::{Flow, LinkArea, OpenFileWatch, Viewer, draw_frame, folder_of, handle_burst};
+use mdlive::{
+    DEFAULT_PORT, Flow, LinkArea, OpenFileWatch, Viewer, draw_frame, folder_of, handle_burst,
+};
 use ratatui_image::picker::{Picker, ProtocolType};
 
 /// Long enough to fold the writes of one editor save into one reload, short enough to feel live.
@@ -20,11 +24,42 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// How long a wait for a key lasts before the loop looks for a file change.
 const POLL: Duration = Duration::from_millis(50);
 
+const USAGE: &str = "usage: mdlive [file.md | folder]\n       mdlive --serve [--port N] file.md";
+
+#[derive(Debug)]
+enum Mode {
+    View(Option<PathBuf>),
+    Serve { file: PathBuf, port: u16 },
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    match args.as_slice() {
+        [] => Some(Mode::View(None)),
+        [flag, ..] if flag == "--serve" => match &args[1..] {
+            [file] => Some(Mode::Serve {
+                file: PathBuf::from(file),
+                port: DEFAULT_PORT,
+            }),
+            [option, port, file] if option == "--port" => Some(Mode::Serve {
+                file: PathBuf::from(file),
+                port: port.to_str()?.parse().ok()?,
+            }),
+            _ => None,
+        },
+        [target] => Some(Mode::View(Some(PathBuf::from(target)))),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let (target, None) = (args.next().map(PathBuf::from), args.next()) else {
-        eprintln!("usage: mdlive [file.md | folder]");
-        return ExitCode::from(2);
+    let target = match parse_args(std::env::args_os().skip(1)) {
+        Some(Mode::View(target)) => target,
+        Some(Mode::Serve { file, port }) => return serve_file(&file, port),
+        None => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
     let config = config::path(
         std::env::var_os("XDG_CONFIG_HOME"),
@@ -100,6 +135,44 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn serve_file(file: &Path, port: u16) -> ExitCode {
+    if file.is_dir() {
+        eprintln!(
+            "mdlive: --serve takes a Markdown file, and {} is a folder",
+            file.display()
+        );
+        return ExitCode::from(2);
+    }
+    if let Err(error) = std::fs::read_to_string(file) {
+        eprintln!("mdlive: {}: {error}", file.display());
+        return ExitCode::FAILURE;
+    }
+    let name = file
+        .file_name()
+        .unwrap_or(file.as_os_str())
+        .to_string_lossy();
+    let host = local_network_ip().map_or_else(|| "localhost".to_owned(), |ip| ip.to_string());
+    let served = mdlive::serve(file, port, |port| {
+        println!("Serving {name} at http://{host}:{port}/");
+        println!("Every device on this network can read this file. Stop with Ctrl-C.");
+    });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mdlive: cannot serve on port {port}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Picks the address of the default route with a UDP connect, which sends no packet. 192.0.2.1 is
+/// a documentation address that nothing answers.
+fn local_network_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 /// Shows a web or mail address in the program the system picks for it. The address goes as one
