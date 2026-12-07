@@ -26,6 +26,11 @@ ignore = [
     # uses it, to measure label text in the fonts installed on the system,
     # never a font that a page or a diagram supplies.
     { id = "RUSTSEC-2026-0192", reason = "parses only the system fonts the Mermaid renderer loads" },
+    # chrono is unmaintained, not vulnerable, and has no fixed version. Only
+    # the Mermaid text renderer uses it, for the calendar dates of a Gantt
+    # chart. No other text renderer without chrono draws as many diagram
+    # types.
+    { id = "RUSTSEC-2026-0543", reason = "mermaid-text uses chrono only for Gantt chart dates" },
 ]
 
 [bans]
