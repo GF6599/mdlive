@@ -155,8 +155,13 @@ fn serve_file(file: &Path, port: u16) -> ExitCode {
         .to_string_lossy();
     let host = local_network_ip().map_or_else(|| "localhost".to_owned(), |ip| ip.to_string());
     let served = mdlive::serve(file, port, |port| {
-        println!("Serving {name} at http://{host}:{port}/");
-        println!("Every device on this network can read this file. Stop with Ctrl-C.");
+        // A closed output, such as a pipe into `head -1`, must not stop the server, and `println!`
+        // panics on one.
+        let _ = writeln!(
+            stdout(),
+            "Serving {name} at http://{host}:{port}/\n\
+             Every device on this network can read this file. Stop with Ctrl-C."
+        );
     });
     match served {
         Ok(()) => ExitCode::SUCCESS,

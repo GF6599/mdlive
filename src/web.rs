@@ -1,5 +1,6 @@
+use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -33,7 +34,7 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
     for request in server.incoming_requests() {
         let answered = answer(request, file, &title);
         if let Err(error) = answered {
-            eprintln!("mdlive: cannot answer a request: {error}");
+            log(format_args!("cannot answer a request: {error}"));
         }
     }
     Ok(())
@@ -53,7 +54,7 @@ fn answer(request: Request, file: &Path, title: &str) -> io::Result<()> {
                 .with_header(header("Content-Security-Policy", PAGE_POLICY)),
         ),
         Err(error) => {
-            eprintln!("mdlive: cannot read {}: {error}", file.display());
+            log(format_args!("cannot read {}: {error}", file.display()));
             request.respond(Response::from_string("Cannot read the file").with_status_code(500))
         }
     }
@@ -97,4 +98,10 @@ fn header(name: &str, value: &str) -> Header {
     // Both parts are ASCII constants of this module, which `from_bytes` always accepts.
     Header::from_bytes(name.as_bytes(), value.as_bytes())
         .unwrap_or_else(|()| unreachable!("invalid header {name}: {value}"))
+}
+
+/// A closed stderr, as a closed terminal leaves, must not stop the server, and `eprintln!` panics
+/// on one.
+fn log(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "mdlive: {message}");
 }
