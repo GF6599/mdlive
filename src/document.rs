@@ -29,6 +29,17 @@ const FOLD_OPEN: &str = "▾ ";
 const PICTURE_MARKER: &str = "▣ ";
 const SUPERSCRIPT_DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 
+/// Shared by the terminal page and the web page, so that both read one file the same way.
+pub(crate) fn markdown_options() -> Options {
+    Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM
+        | Options::ENABLE_MATH
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+}
+
 /// A Markdown source laid out for one text width.
 #[derive(Debug, Default)]
 pub struct Document {
@@ -333,15 +344,8 @@ impl<'a> Builder<'a> {
     }
 
     fn build(mut self, markdown: &str) -> Document {
-        let options = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM
-            | Options::ENABLE_MATH
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
         let mut footnote: Option<Footnote> = None;
-        for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(markdown, markdown_options()).into_offset_iter() {
             let event = match event {
                 // pulldown-cmark closes a formula at a dollar sign before a digit, which reads two
                 // prices in a sentence as math. VS Code's preview refuses that close, and so do we.
