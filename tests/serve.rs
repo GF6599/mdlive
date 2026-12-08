@@ -818,7 +818,10 @@ fn shows_maths_as_text() {
     // Then: the formulas show as text and the prices stay prices
     assert!(body.contains("x²"), "{body}");
     assert!(body.contains("$3.93 in all ($0.31 each)"), "{body}");
-    assert!(body.contains("<pre class=\"math\">α + β</pre>"), "{body}");
+    assert!(
+        body.contains("<span class=\"math display\">α + β</span>"),
+        "{body}"
+    );
 }
 
 /// Styles the page in the colours of the theme that the config file names.
