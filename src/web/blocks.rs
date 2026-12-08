@@ -103,15 +103,16 @@ pub(super) fn inline_math(latex: &str) -> String {
     html
 }
 
-/// A display formula in a `<pre>`, so the columns of a matrix stay aligned.
+/// A display formula in a block `<span>`, which a paragraph may hold where it may not hold a
+/// `<pre>`. The stylesheet keeps its rows, so the columns of a matrix stay aligned.
 pub(super) fn display_math(latex: &str) -> String {
-    let mut html = String::from("<pre class=\"math\">");
+    let mut html = String::from("<span class=\"math display\">");
     // A String never refuses a write, so the result carries no error.
     let _ = escape_html(
         &mut html,
         &display_rows(latex, DISPLAY_MATH_COLUMNS).join("\n"),
     );
-    html.push_str("</pre>");
+    html.push_str("</span>");
     html
 }
 

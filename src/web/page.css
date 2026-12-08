@@ -54,6 +54,8 @@ pre {
 pre code { color: var(--text); font-size: 0.85rem; white-space: pre-wrap; }
 
 .math { font-family: var(--mono); color: var(--iris); }
+/* A display formula keeps its rows, so the columns of a matrix stay aligned. */
+.math.display { display: block; white-space: pre; text-align: center; overflow-x: auto; margin: 1.2rem 0; }
 
 img, video { display: block; max-width: 100%; height: auto; margin: 1.6rem auto; }
 
