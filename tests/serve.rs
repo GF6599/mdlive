@@ -848,6 +848,36 @@ fn styles_the_page_in_the_configured_theme() {
     assert!(!css.contains("#191724"), "{css}");
 }
 
+/// Aligns each table column by a class, because the policy refuses a style attribute.
+///
+/// Why it matters: a column of numbers lines up on the right, as its Markdown asks.
+#[test]
+fn aligns_table_columns_by_class() {
+    // Given: a server for a file with a table whose second column aligns right
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "| Site | kWh |\n|:--|--:|\n| Shed | 9.2 |\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+
+    // Then: each aligned cell names its side in a class, and no cell carries a style
+    assert!(
+        body.contains("<th class=\"align-right\">kWh</th>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<td class=\"align-right\">9.2</td>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<td class=\"align-left\">Shed</td>"),
+        "{body}"
+    );
+    assert!(!body.contains("style="), "{body}");
+}
+
 /// Draws a Mermaid block as an SVG picture from the server, and shows a block that does not
 /// parse as its source.
 ///

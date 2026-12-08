@@ -466,6 +466,7 @@ fn page(served: &Served, file: &Path, markdown: &str) -> String {
 fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str) -> Vec<Event<'a>> {
     let site = &served.site;
     let mut diagrams = served.diagrams.redraw(file);
+    let mut table = blocks::Table::default();
     let mut out = Vec::new();
     let mut parser = events(markdown).map(|(event, _)| event);
     while let Some(event) = parser.next() {
@@ -516,6 +517,25 @@ fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str)
                     id,
                 }));
             }
+            Event::Start(Tag::Table(alignments)) => {
+                table = blocks::Table::new(&alignments);
+                out.push(Event::Start(Tag::Table(alignments)));
+            }
+            Event::Start(Tag::TableHead) => {
+                table.start_head();
+                out.push(Event::Start(Tag::TableHead));
+            }
+            Event::End(TagEnd::TableHead) => {
+                table.end_head();
+                out.push(Event::End(TagEnd::TableHead));
+            }
+            Event::Start(Tag::TableRow) => {
+                table.start_row();
+                out.push(Event::Start(Tag::TableRow));
+            }
+            // The writer would align a cell with a style attribute, which the policy refuses.
+            Event::Start(Tag::TableCell) => out.push(Event::Html(table.start_cell().into())),
+            Event::End(TagEnd::TableCell) => out.push(Event::Html(table.end_cell().into())),
             Event::InlineMath(latex) => {
                 out.push(Event::InlineHtml(blocks::inline_math(&latex).into()))
             }

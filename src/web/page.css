@@ -76,6 +76,9 @@ th {
   letter-spacing: 0.04em;
 }
 td { font-variant-numeric: tabular-nums; }
+.align-left { text-align: left; }
+.align-center { text-align: center; }
+.align-right { text-align: right; }
 
 ul, ol { padding-left: 1.4rem; }
 li { margin: 0.28rem 0; }

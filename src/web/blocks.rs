@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use pulldown_cmark::Alignment;
 use pulldown_cmark_escape::{escape_href, escape_html, escape_html_body_text};
 
 use crate::diagrams::draw_svg;
@@ -112,4 +113,53 @@ pub(super) fn display_math(latex: &str) -> String {
     );
     html.push_str("</pre>");
     html
+}
+
+/// The place in a table, so each cell names the side its column aligns to.
+#[derive(Debug, Default)]
+pub(super) struct Table {
+    alignments: Vec<Alignment>,
+    in_head: bool,
+    column: usize,
+}
+
+impl Table {
+    pub(super) fn new(alignments: &[Alignment]) -> Self {
+        Self {
+            alignments: alignments.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn start_head(&mut self) {
+        self.in_head = true;
+        self.column = 0;
+    }
+
+    pub(super) fn end_head(&mut self) {
+        self.in_head = false;
+    }
+
+    pub(super) fn start_row(&mut self) {
+        self.column = 0;
+    }
+
+    pub(super) fn start_cell(&mut self) -> &'static str {
+        let alignment = self.alignments.get(self.column).copied();
+        self.column += 1;
+        match (self.in_head, alignment) {
+            (true, Some(Alignment::Left)) => "<th class=\"align-left\">",
+            (true, Some(Alignment::Center)) => "<th class=\"align-center\">",
+            (true, Some(Alignment::Right)) => "<th class=\"align-right\">",
+            (true, _) => "<th>",
+            (false, Some(Alignment::Left)) => "<td class=\"align-left\">",
+            (false, Some(Alignment::Center)) => "<td class=\"align-center\">",
+            (false, Some(Alignment::Right)) => "<td class=\"align-right\">",
+            (false, _) => "<td>",
+        }
+    }
+
+    pub(super) fn end_cell(&self) -> &'static str {
+        if self.in_head { "</th>" } else { "</td>" }
+    }
 }
