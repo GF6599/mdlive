@@ -1,28 +1,38 @@
+mod site;
+
 use std::fmt;
-use std::fs;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{Parser, html};
-use pulldown_cmark_escape::escape_html;
+use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
+use pulldown_cmark_escape::{escape_href, escape_html};
 
+use self::site::{Kind, Site};
 use crate::document::markdown_options;
+use crate::video::video_type;
 use crate::watch::{DEBOUNCE, watch_file};
 
 /// Fixed, so a bookmark on a phone keeps working.
 pub const DEFAULT_PORT: u16 = 4747;
 
 /// Runs only the server's own script, so raw HTML in a Markdown file cannot run code in the
-/// reader's browser, and lets that script reach only this server. `default-src` does not govern
-/// the last three directives, so each closes on its own: a raw form that posts to another site, a
-/// `<base>` that moves every link, and a frame on another site.
+/// reader's browser, and lets the page reach only this server, as the terminal view shows local
+/// pictures only. `default-src` does not govern the last three directives, so each closes on its
+/// own: a raw form that posts to another site, a `<base>` that moves every link, and a frame on
+/// another site.
 const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
-     form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+     img-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; \
+     frame-ancestors 'none'";
+
+/// A reader can open a picture on its own, and an SVG opened that way is a document that could
+/// run its own script with this server's origin, so every served file runs in a sandbox.
+const FILE_POLICY: &str = "default-src 'none'; sandbox";
 
 /// Fetches the page again on each save and swaps it in where the reader is.
 const LIVE_SCRIPT: &str = include_str!("live.js");
@@ -33,6 +43,15 @@ const MAX_EVENT_STREAMS: usize = 16;
 /// How often an idle event stream checks that its reader is still there, so a closed page frees
 /// its place without waiting for the next save.
 const READER_CHECK: Duration = Duration::from_secs(1);
+
+/// What every request thread shares.
+#[derive(Debug)]
+struct Served {
+    /// The file `/` shows.
+    file: PathBuf,
+    site: Site,
+    streams: Streams,
+}
 
 #[derive(Debug, Default)]
 struct Streams {
@@ -65,16 +84,16 @@ const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     announce(listener.local_addr()?.port());
-    let title: Arc<str> = file
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-        .into();
-    let file: Arc<Path> = file.into();
-    let streams = Arc::new(Streams::default());
-    let _watch = watch_file(&file, DEBOUNCE, {
-        let (streams, watched) = (Arc::clone(&streams), file.display().to_string());
+    let served = Arc::new(Served {
+        file: file.canonicalize()?,
+        site: Site::of(file)?,
+        streams: Streams::default(),
+    });
+    let _watch = watch_file(file, DEBOUNCE, {
+        let (served, watched) = (Arc::clone(&served), file.display().to_string());
         move |change| match change {
-            Ok(()) => streams
+            Ok(()) => served
+                .streams
                 .senders
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -95,9 +114,9 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
                 continue;
             }
         };
-        let (file, title, streams) = (Arc::clone(&file), Arc::clone(&title), Arc::clone(&streams));
+        let served = Arc::clone(&served);
         let spawned = thread::Builder::new().spawn(move || {
-            if let Err(error) = answer(stream, &file, &title, &streams) {
+            if let Err(error) = answer(stream, &served) {
                 log(format_args!("cannot answer a request: {error}"));
             }
         });
@@ -108,7 +127,7 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
     Ok(())
 }
 
-fn answer(mut stream: TcpStream, file: &Path, title: &str, streams: &Streams) -> io::Result<()> {
+fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
     stream.set_write_timeout(Some(STALL_TIMEOUT))?;
     let Some(head) = read_head(&mut stream, Instant::now() + STALL_TIMEOUT)? else {
         return Ok(());
@@ -118,31 +137,40 @@ fn answer(mut stream: TcpStream, file: &Path, title: &str, streams: &Streams) ->
     if !matches!(request.parse(&head), Ok(httparse::Status::Complete(_))) {
         return respond(&mut stream, "400 Bad Request", &[], b"Bad request");
     }
-    let host = request
-        .headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("host"))
-        .and_then(|header| std::str::from_utf8(header.value).ok());
-    if !host.is_some_and(is_local_name) {
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .and_then(|header| std::str::from_utf8(header.value).ok())
+    };
+    if !header("host").is_some_and(is_local_name) {
         return respond(&mut stream, "403 Forbidden", &[], b"Forbidden");
     }
     if request.method != Some("GET") {
         return respond(&mut stream, "404 Not Found", &[], b"Not found");
     }
-    match request.path {
-        Some("/") => answer_page(&mut stream, file, title),
-        Some("/live.js") => respond(
+    let Some(path) = request.path else {
+        return respond(&mut stream, "400 Bad Request", &[], b"Bad request");
+    };
+    match path {
+        "/" => answer_page(&mut stream, &served.site, &served.file),
+        "/live.js" => respond(
             &mut stream,
             "200 OK",
             &[("Content-Type", "text/javascript; charset=utf-8")],
             LIVE_SCRIPT.as_bytes(),
         ),
-        Some("/events") => send_events(&mut stream, streams),
-        _ => respond(&mut stream, "404 Not Found", &[], b"Not found"),
+        "/events" => send_events(&mut stream, &served.streams),
+        _ => match served.site.file(path) {
+            Some((file, Kind::Page)) => answer_page(&mut stream, &served.site, &file),
+            Some((file, Kind::Media(kind))) => send_file(&mut stream, &file, kind, header("range")),
+            None => respond(&mut stream, "404 Not Found", &[], b"Not found"),
+        },
     }
 }
 
-fn answer_page(stream: &mut TcpStream, file: &Path, title: &str) -> io::Result<()> {
+fn answer_page(stream: &mut TcpStream, site: &Site, file: &Path) -> io::Result<()> {
     match fs::read_to_string(file) {
         Ok(markdown) => respond(
             stream,
@@ -151,7 +179,7 @@ fn answer_page(stream: &mut TcpStream, file: &Path, title: &str) -> io::Result<(
                 ("Content-Type", "text/html; charset=utf-8"),
                 ("Content-Security-Policy", PAGE_POLICY),
             ],
-            page(title, &markdown).as_bytes(),
+            page(site, file, &markdown).as_bytes(),
         ),
         Err(error) => {
             log(format_args!("cannot read {}: {error}", file.display()));
@@ -162,6 +190,74 @@ fn answer_page(stream: &mut TcpStream, file: &Path, title: &str) -> io::Result<(
                 b"Cannot read the file",
             )
         }
+    }
+}
+
+/// Sends a picture or a video from the disk, whole or in the one byte range the browser asks for.
+fn send_file(
+    stream: &mut TcpStream,
+    file: &Path,
+    kind: &str,
+    range: Option<&str>,
+) -> io::Result<()> {
+    let mut opened = File::open(file)?;
+    let size = opened.metadata()?.len();
+    let mut headers = vec![
+        ("Content-Type", kind.to_owned()),
+        ("Content-Security-Policy", FILE_POLICY.to_owned()),
+        ("Accept-Ranges", "bytes".to_owned()),
+    ];
+    let (status, start, length) = match range.map_or(Wanted::Whole, |range| wanted(range, size)) {
+        Wanted::Whole => ("200 OK", 0, size),
+        Wanted::Part(start, end) => {
+            headers.push(("Content-Range", format!("bytes {start}-{end}/{size}")));
+            ("206 Partial Content", start, end - start + 1)
+        }
+        Wanted::Outside => {
+            headers.push(("Content-Range", format!("bytes */{size}")));
+            ("416 Range Not Satisfiable", 0, 0)
+        }
+    };
+    let headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    write_head(stream, status, &headers, length)?;
+    opened.seek(SeekFrom::Start(start))?;
+    io::copy(&mut opened.take(length), stream)?;
+    stream.flush()
+}
+
+/// The part of a file a `Range` header asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    Whole,
+    /// The first and the last byte, both inside the file.
+    Part(u64, u64),
+    Outside,
+}
+
+/// Reads one byte range of `size` bytes. A header with several ranges or a malformed one asks
+/// for the whole file, which HTTP allows, because a browser asks for one range at a time.
+fn wanted(range: &str, size: u64) -> Wanted {
+    let Some((first, last)) = range
+        .trim()
+        .strip_prefix("bytes=")
+        .and_then(|ranges| ranges.split_once('-'))
+    else {
+        return Wanted::Whole;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    match (first.parse::<u64>(), last.parse::<u64>()) {
+        (Ok(start), _) if start >= size => Wanted::Outside,
+        (Ok(start), Ok(end)) if end >= start => Wanted::Part(start, end.min(size - 1)),
+        (Ok(start), Err(_)) if last.is_empty() => Wanted::Part(start, size - 1),
+        (Err(_), Ok(0)) if first.is_empty() => Wanted::Outside,
+        (Err(_), Ok(count)) if first.is_empty() && size > 0 => {
+            Wanted::Part(size - count.min(size), size - 1)
+        }
+        (Err(_), Ok(_)) if first.is_empty() => Wanted::Outside,
+        _ => Wanted::Whole,
     }
 }
 
@@ -264,18 +360,26 @@ fn respond(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
+    write_head(stream, status, headers, body.len() as u64)?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn write_head(
+    stream: &mut TcpStream,
+    status: &str,
+    headers: &[(&str, &str)],
+    length: u64,
+) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nX-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n"
     );
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    stream.write_all(head.as_bytes())
 }
 
 /// Admits a browser that reached the server by an IP address, `localhost` or an mDNS `.local`
@@ -293,18 +397,91 @@ fn host_name(host: &str) -> &str {
     }
 }
 
-fn page(title: &str, markdown: &str) -> String {
+/// The page for a Markdown `file`, with each picture and link that names a file the server answers
+/// for pointed at that file's address, and each video as a player.
+fn page(site: &Site, file: &Path, markdown: &str) -> String {
+    let title = file
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let base = file.parent().unwrap_or(Path::new("/"));
     let mut out = String::from(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <script src=\"/live.js\" defer></script>\n<title>",
     );
     // A String never refuses a write, so the result carries no error.
-    let _ = escape_html(&mut out, title);
+    let _ = escape_html(&mut out, &title);
     out.push_str("</title>\n</head>\n<body>\n");
-    html::push_html(&mut out, Parser::new_ext(markdown, markdown_options()));
+    html::push_html(&mut out, with_addresses(site, base, markdown).into_iter());
     out.push_str("</body>\n</html>\n");
     out
+}
+
+fn with_addresses<'a>(site: &Site, base: &Path, markdown: &'a str) -> Vec<Event<'a>> {
+    let mut events = Vec::new();
+    let mut parser = Parser::new_ext(markdown, markdown_options());
+    while let Some(event) = parser.next() {
+        match event {
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => match site.address(base, &dest_url) {
+                Some(address) if video_type(Path::new(&address)).is_some() => {
+                    let mut alt = String::new();
+                    for inner in parser.by_ref() {
+                        match inner {
+                            Event::End(TagEnd::Image) => break,
+                            Event::Text(text) | Event::Code(text) => alt.push_str(&text),
+                            _ => {}
+                        }
+                    }
+                    events.push(Event::Html(video_player(&address, &alt).into()));
+                }
+                found => events.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: found.map_or(dest_url, CowStr::from),
+                    title,
+                    id,
+                })),
+            },
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let (target, fragment) = dest_url
+                    .split_once('#')
+                    .map_or((&*dest_url, None), |(target, fragment)| {
+                        (target, Some(fragment))
+                    });
+                let found = match (site.address(base, target), fragment) {
+                    (Some(address), Some(fragment)) => Some(format!("{address}#{fragment}")),
+                    (address, _) => address,
+                };
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: found.map_or(dest_url, CowStr::from),
+                    title,
+                    id,
+                }));
+            }
+            other => events.push(other),
+        }
+    }
+    events
+}
+
+fn video_player(address: &str, alt: &str) -> String {
+    let mut player = String::from("<video controls preload=\"metadata\" src=\"");
+    // A String never refuses a write, so the results carry no error.
+    let _ = escape_href(&mut player, address);
+    player.push_str("\" title=\"");
+    let _ = escape_html(&mut player, alt);
+    player.push_str("\"></video>");
+    player
 }
 
 /// A closed stderr, as a closed terminal leaves, must not stop the server, and `eprintln!` panics
@@ -321,7 +498,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::read_head;
+    use super::{Wanted, read_head, wanted};
 
     /// A client that sends its request head one byte at a time is cut off at the deadline.
     ///
@@ -359,5 +536,26 @@ mod tests {
         );
         drop(stream);
         client.join().unwrap();
+    }
+
+    /// Reads the one byte range a browser asks for, and asks for the whole file when the header
+    /// is anything else.
+    ///
+    /// Why it matters: a wrong range plays the wrong part of a video, and an error on a header
+    /// some client sends would leave that client with no file at all.
+    #[test]
+    fn reads_one_byte_range_and_falls_back_to_the_whole_file() {
+        for (header, size, expected) in [
+            ("bytes=0-0", 10, Wanted::Part(0, 0)),
+            ("bytes=-20", 10, Wanted::Part(0, 9)),
+            ("bytes=-0", 10, Wanted::Outside),
+            ("bytes=0-", 0, Wanted::Outside),
+            ("bytes=0-1,4-5", 10, Wanted::Whole),
+            ("bytes=5-2", 10, Wanted::Whole),
+            ("items=0-1", 10, Wanted::Whole),
+            ("bytes=x-1", 10, Wanted::Whole),
+        ] {
+            assert_eq!(wanted(header, size), expected, "{header} of {size}");
+        }
     }
 }

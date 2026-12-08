@@ -2,7 +2,7 @@
 const events = new EventSource("/events");
 
 events.addEventListener("message", async () => {
-  const response = await fetch("/", { cache: "no-store" });
+  const response = await fetch(location.pathname, { cache: "no-store" });
   if (!response.ok) {
     return;
   }
