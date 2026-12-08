@@ -1,3 +1,4 @@
+mod blocks;
 mod site;
 
 use std::fmt;
@@ -10,11 +11,14 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd, html};
 use pulldown_cmark_escape::{escape_href, escape_html};
 
+use self::blocks::{DIAGRAM_PREFIX, Diagrams};
 use self::site::{Kind, Site};
-use crate::document::markdown_options;
+use crate::document::{events, fence_language};
+use crate::highlight::code_css;
+use crate::theme::Palette;
 use crate::video::video_type;
 use crate::watch::{DEBOUNCE, watch_file};
 
@@ -26,13 +30,16 @@ pub const DEFAULT_PORT: u16 = 4747;
 /// pictures only. `default-src` does not govern the last three directives, so each closes on its
 /// own: a raw form that posts to another site, a `<base>` that moves every link, and a frame on
 /// another site.
-const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
-     img-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; \
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     connect-src 'self'; img-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; \
      frame-ancestors 'none'";
 
 /// A reader can open a picture on its own, and an SVG opened that way is a document that could
 /// run its own script with this server's origin, so every served file runs in a sandbox.
 const FILE_POLICY: &str = "default-src 'none'; sandbox";
+
+/// A drawn diagram styles itself from within, which only a picture may do, and runs no script.
+const DIAGRAM_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /// Fetches the page again on each save and swaps it in where the reader is.
 const LIVE_SCRIPT: &str = include_str!("live.js");
@@ -51,6 +58,9 @@ struct Served {
     file: PathBuf,
     site: Site,
     streams: Streams,
+    diagrams: Diagrams,
+    /// The colours of the code, from the theme of the config file.
+    stylesheet: String,
 }
 
 #[derive(Debug, Default)]
@@ -81,13 +91,20 @@ const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 /// `announce` receives the bound port once the socket listens, which differs from `port` when
 /// `port` is 0.
-pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<()> {
+pub fn serve(
+    file: &Path,
+    port: u16,
+    palette: &Palette,
+    announce: impl FnOnce(u16),
+) -> io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     announce(listener.local_addr()?.port());
     let served = Arc::new(Served {
         file: file.canonicalize()?,
         site: Site::of(file)?,
         streams: Streams::default(),
+        diagrams: Diagrams::default(),
+        stylesheet: code_css(palette),
     });
     let _watch = watch_file(file, DEBOUNCE, {
         let (served, watched) = (Arc::clone(&served), file.display().to_string());
@@ -154,23 +171,47 @@ fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
         return respond(&mut stream, "400 Bad Request", &[], b"Bad request");
     };
     match path {
-        "/" => answer_page(&mut stream, &served.site, &served.file),
+        "/" => answer_page(&mut stream, served, &served.file),
         "/live.js" => respond(
             &mut stream,
             "200 OK",
             &[("Content-Type", "text/javascript; charset=utf-8")],
             LIVE_SCRIPT.as_bytes(),
         ),
+        "/style.css" => respond(
+            &mut stream,
+            "200 OK",
+            &[("Content-Type", "text/css; charset=utf-8")],
+            served.stylesheet.as_bytes(),
+        ),
         "/events" => send_events(&mut stream, &served.streams),
+        _ if path.starts_with(DIAGRAM_PREFIX) => {
+            let svg = path
+                .strip_prefix(DIAGRAM_PREFIX)
+                .and_then(|rest| rest.strip_suffix(".svg"))
+                .and_then(|name| served.diagrams.svg(name));
+            match svg {
+                Some(svg) => respond(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "image/svg+xml"),
+                        ("Content-Security-Policy", DIAGRAM_POLICY),
+                    ],
+                    svg.as_bytes(),
+                ),
+                None => respond(&mut stream, "404 Not Found", &[], b"Not found"),
+            }
+        }
         _ => match served.site.file(path) {
-            Some((file, Kind::Page)) => answer_page(&mut stream, &served.site, &file),
+            Some((file, Kind::Page)) => answer_page(&mut stream, served, &file),
             Some((file, Kind::Media(kind))) => send_file(&mut stream, &file, kind, header("range")),
             None => respond(&mut stream, "404 Not Found", &[], b"Not found"),
         },
     }
 }
 
-fn answer_page(stream: &mut TcpStream, site: &Site, file: &Path) -> io::Result<()> {
+fn answer_page(stream: &mut TcpStream, served: &Served, file: &Path) -> io::Result<()> {
     match fs::read_to_string(file) {
         Ok(markdown) => respond(
             stream,
@@ -179,7 +220,7 @@ fn answer_page(stream: &mut TcpStream, site: &Site, file: &Path) -> io::Result<(
                 ("Content-Type", "text/html; charset=utf-8"),
                 ("Content-Security-Policy", PAGE_POLICY),
             ],
-            page(site, file, &markdown).as_bytes(),
+            page(served, file, &markdown).as_bytes(),
         ),
         Err(error) => {
             log(format_args!("cannot read {}: {error}", file.display()));
@@ -398,8 +439,9 @@ fn host_name(host: &str) -> &str {
 }
 
 /// The page for a Markdown `file`, with each picture and link that names a file the server answers
-/// for pointed at that file's address, and each video as a player.
-fn page(site: &Site, file: &Path, markdown: &str) -> String {
+/// for pointed at that file's address, each video as a player, code in colour, maths as text and
+/// each Mermaid block as a picture.
+fn page(served: &Served, file: &Path, markdown: &str) -> String {
     let title = file
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -407,19 +449,25 @@ fn page(site: &Site, file: &Path, markdown: &str) -> String {
     let mut out = String::from(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <link rel=\"stylesheet\" href=\"/style.css\">\n\
          <script src=\"/live.js\" defer></script>\n<title>",
     );
     // A String never refuses a write, so the result carries no error.
     let _ = escape_html(&mut out, &title);
     out.push_str("</title>\n</head>\n<body>\n");
-    html::push_html(&mut out, with_addresses(site, base, markdown).into_iter());
+    html::push_html(
+        &mut out,
+        page_events(served, file, base, markdown).into_iter(),
+    );
     out.push_str("</body>\n</html>\n");
     out
 }
 
-fn with_addresses<'a>(site: &Site, base: &Path, markdown: &'a str) -> Vec<Event<'a>> {
-    let mut events = Vec::new();
-    let mut parser = Parser::new_ext(markdown, markdown_options());
+fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str) -> Vec<Event<'a>> {
+    let site = &served.site;
+    let mut diagrams = served.diagrams.redraw(file);
+    let mut out = Vec::new();
+    let mut parser = events(markdown).map(|(event, _)| event);
     while let Some(event) = parser.next() {
         match event {
             Event::Start(Tag::Image {
@@ -437,9 +485,9 @@ fn with_addresses<'a>(site: &Site, base: &Path, markdown: &'a str) -> Vec<Event<
                             _ => {}
                         }
                     }
-                    events.push(Event::Html(video_player(&address, &alt).into()));
+                    out.push(Event::Html(video_player(&address, &alt).into()));
                 }
-                found => events.push(Event::Start(Tag::Image {
+                found => out.push(Event::Start(Tag::Image {
                     link_type,
                     dest_url: found.map_or(dest_url, CowStr::from),
                     title,
@@ -461,17 +509,50 @@ fn with_addresses<'a>(site: &Site, base: &Path, markdown: &'a str) -> Vec<Event<
                     (Some(address), Some(fragment)) => Some(format!("{address}#{fragment}")),
                     (address, _) => address,
                 };
-                events.push(Event::Start(Tag::Link {
+                out.push(Event::Start(Tag::Link {
                     link_type,
                     dest_url: found.map_or(dest_url, CowStr::from),
                     title,
                     id,
                 }));
             }
-            other => events.push(other),
+            Event::InlineMath(latex) => {
+                out.push(Event::InlineHtml(blocks::inline_math(&latex).into()))
+            }
+            Event::DisplayMath(latex) => {
+                out.push(Event::InlineHtml(blocks::display_math(&latex).into()));
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let mut source = String::new();
+                for inner in parser.by_ref() {
+                    match inner {
+                        Event::End(TagEnd::CodeBlock) => break,
+                        Event::Text(text) => source.push_str(&text),
+                        _ => {}
+                    }
+                }
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => fence_language(info),
+                    CodeBlockKind::Indented => "",
+                };
+                let drawn = if language == "mermaid" {
+                    diagrams.block(&source)
+                } else {
+                    blocks::code(&source, language)
+                };
+                match drawn {
+                    Some(html) => out.push(Event::Html(html.into())),
+                    None => out.extend([
+                        Event::Start(Tag::CodeBlock(kind)),
+                        Event::Text(source.into()),
+                        Event::End(TagEnd::CodeBlock),
+                    ]),
+                }
+            }
+            other => out.push(other),
         }
     }
-    events
+    out
 }
 
 fn video_player(address: &str, alt: &str) -> String {

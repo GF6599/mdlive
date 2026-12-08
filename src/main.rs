@@ -14,6 +14,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, window_size,
 };
 use mdlive::config::{self, Config};
+use mdlive::theme::Palette;
 use mdlive::{
     DEBOUNCE, DEFAULT_PORT, Flow, LinkArea, OpenFileWatch, Viewer, draw_frame, folder_of,
     handle_burst,
@@ -52,13 +53,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
 }
 
 fn main() -> ExitCode {
-    let target = match parse_args(std::env::args_os().skip(1)) {
-        Some(Mode::View(target)) => target,
-        Some(Mode::Serve { file, port }) => return serve_file(&file, port),
-        None => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+    let Some(mode) = parse_args(std::env::args_os().skip(1)) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
     let config = config::path(
         std::env::var_os("XDG_CONFIG_HOME"),
@@ -71,6 +68,10 @@ fn main() -> ExitCode {
             eprintln!("mdlive: {error}");
             return ExitCode::FAILURE;
         }
+    };
+    let target = match mode {
+        Mode::View(target) => target,
+        Mode::Serve { file, port } => return serve_file(&file, port, config.palette),
     };
     let target = target.unwrap_or_else(|| PathBuf::from("."));
     let name = target.canonicalize().unwrap_or_else(|_| target.clone());
@@ -136,7 +137,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve_file(file: &Path, port: u16) -> ExitCode {
+fn serve_file(file: &Path, port: u16, palette: &Palette) -> ExitCode {
     if file.is_dir() {
         eprintln!(
             "mdlive: --serve takes a Markdown file, and {} is a folder",
@@ -153,7 +154,7 @@ fn serve_file(file: &Path, port: u16) -> ExitCode {
         .unwrap_or(file.as_os_str())
         .to_string_lossy();
     let host = local_network_ip().map_or_else(|| "localhost".to_owned(), |ip| ip.to_string());
-    let served = mdlive::serve(file, port, |port| {
+    let served = mdlive::serve(file, port, palette, |port| {
         // A closed output, such as a pipe into `head -1`, must not stop the server, and `println!`
         // panics on one.
         let _ = writeln!(
