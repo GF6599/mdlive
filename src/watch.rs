@@ -6,6 +6,9 @@ use std::time::Duration;
 use notify_debouncer_mini::notify::{self, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 
+/// Long enough to fold the writes of one editor save into one reload, short enough to feel live.
+pub const DEBOUNCE: Duration = Duration::from_millis(100);
+
 /// Watches one file until dropped.
 pub struct FileWatch {
     _debouncer: Debouncer<RecommendedWatcher>,
