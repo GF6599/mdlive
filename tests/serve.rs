@@ -274,11 +274,15 @@ impl Repository {
         fs::write(
             root.join("docs/doc.md"),
             "# Guide\n\n![beside](img/a.png)\n\n![site root](/diagrams/b.svg)\n\n\
-             ![above](../shared/c.gif)\n\n![clip](clip.mp4)\n\n[next](other.md#part)\n",
+             ![above](../shared/c.gif)\n\n![clip](clip.mp4)\n\n[next](other.md#part)\n\n\
+             ![linked out](link.png)\n\n[outside](../../outside/outside.md)\n\n\
+             [notes](../.git/notes.md) [env](../.env) [code](../src/main.rs)\n",
         )
         .unwrap();
         fs::write(root.join("docs/other.md"), "# Other page\n").unwrap();
         fs::write(root.join("docs/img/a.png"), b"\x89PNG picture a").unwrap();
+        fs::write(root.join("docs/img/holiday.png"), b"secret-unreferenced").unwrap();
+        fs::write(root.join("docs/draft.md"), "# secret-draft\n").unwrap();
         fs::write(
             root.join("public/diagrams/b.svg"),
             "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
@@ -375,17 +379,20 @@ fn opens_a_linked_markdown_file_as_a_page() {
     assert!(body.contains("<title>other.md</title>"), "{body}");
 }
 
-/// Answers 404 for every address outside the repository, every hidden file, every file that is
-/// neither a page nor a picture nor a video, and every address that does not decode.
+/// Answers 404 for every file no page references, every address outside the repository, every
+/// hidden file, every file that is neither a page nor a picture nor a video, and every address
+/// that does not decode.
 ///
-/// Why it matters: anybody on the network can ask for any address, and a key, a `.env` or a
-/// source file must stay on the machine.
+/// Why it matters: anybody on the network can ask for any address, and a key, a `.env`, a source
+/// file or a photo the documents never show must stay on the machine.
 #[test]
 fn refuses_every_file_outside_the_repository_or_of_another_kind() {
     // Given: a server for a page in a repository that holds private files
     let repository = Repository::new();
     let server = Server::start(&repository.page());
     let outside = repository.outside.join("outside.md");
+    // And: a reader who has loaded the page, so every file it references is known
+    server.get("/");
 
     let leaked = [
         "/../outside/outside.md".to_owned(),
@@ -400,6 +407,8 @@ fn refuses_every_file_outside_the_repository_or_of_another_kind() {
         "/src/main.rs".to_owned(),
         "/docs/%zz.md".to_owned(),
         "/docs/missing.md".to_owned(),
+        "/docs/img/holiday.png".to_owned(),
+        "/docs/draft.md".to_owned(),
         "/docs".to_owned(),
     ]
     .iter()
