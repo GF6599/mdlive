@@ -203,14 +203,15 @@ fn send_events(stream: &mut TcpStream, streams: &Streams) -> io::Result<()> {
     }
 }
 
-/// A reader that closed its page has sent the end of its stream, which a peek sees at once. A
-/// browser sends nothing else on an event stream.
+/// A browser sends nothing on an event stream after its request, so the end of the stream and a
+/// stray byte both end it. A check for the end alone would let a client that sends one byte and
+/// closes hold its place for ever.
 fn reader_left(stream: &TcpStream) -> io::Result<bool> {
     stream.set_nonblocking(true)?;
     let peeked = stream.peek(&mut [0; 1]);
     stream.set_nonblocking(false)?;
     match peeked {
-        Ok(read) => Ok(read == 0),
+        Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
         Err(error) => Err(error),
     }

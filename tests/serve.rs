@@ -491,8 +491,10 @@ fn limits_open_event_streams_and_frees_the_place_of_a_reader_that_left() {
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(body.contains("Still open"), "{body}");
 
-    // When: one reader leaves
-    drop(open.pop());
+    // When: one reader sends a stray byte and leaves
+    let mut leaving = open.pop().unwrap().into_inner();
+    leaving.write_all(b"x").unwrap();
+    drop(leaving);
     // Then: a new reader gets a stream soon after
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
