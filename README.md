@@ -70,9 +70,9 @@ mdlive --serve README.md              # on port 4747
 mdlive --serve --port 8080 README.md  # on another port
 ```
 
-`--serve` shows the file as a web page instead of in the terminal. It prints an address such as `http://192.168.1.20:4747/`, which a phone or another computer on the same network can open. Each save shows on every open page within a moment, at the place the reader has scrolled to. Stop the server with `Ctrl-C`.
+`--serve` shows the file as a web page instead of in the terminal. It prints an address such as `http://192.168.1.20:4747/`, which a phone or another computer on the same network can open. The page shows its pictures and videos, found the way the terminal view finds them, and a link to another Markdown file opens that file as a page. Each save shows on every open page within a moment, at the place the reader has scrolled to. Stop the server with `Ctrl-C`.
 
-The server listens on every network interface and asks for no password. So every device on the network can read the file while it runs, which on a shared or public Wi-Fi includes strangers. It answers only for the file itself at `/` and for its own reload script, and every other path gets `404`. It answers only a browser that reached it by an IP address, `localhost` or a `.local` name, so a web page on the internet cannot point its own domain at your machine and read the file. The page runs only that script from the server, so a `<script>` tag in the Markdown does nothing in the browser.
+The server listens on every network interface and asks for no password. So every device on the network can read the file while it runs, which on a shared or public Wi-Fi includes strangers. It answers only for the Markdown files, pictures and videos in the repository that holds the file, or in the file's own folder outside a repository, and never for a file in a hidden folder such as `.git/`. Every other address gets `404`, so a `.env`, a key or the source code stays on the machine. The page loads no picture from another site. It answers only a browser that reached it by an IP address, `localhost` or a `.local` name, so a web page on the internet cannot point its own domain at your machine and read the file. The page runs only that script from the server, so a `<script>` tag in the Markdown does nothing in the browser.
 
 ### Settings
 
