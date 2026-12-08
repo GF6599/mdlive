@@ -17,8 +17,9 @@ pub(super) const DIAGRAM_PREFIX: &str = "/.mdlive/diagram/";
 /// A display formula wider than this stays on one row, which the page scrolls sideways.
 const DISPLAY_MATH_COLUMNS: usize = 100;
 
-/// The diagrams of the last version of each page shown. Drawing one takes about 20 ms, so a page
-/// shown again reuses each diagram whose source did not change, and forgets the rest.
+/// The diagrams of the last version of each page shown. Drawing one takes about 9 ms in a release
+/// build, so a page shown again reuses each diagram whose source did not change, and forgets the
+/// rest.
 #[derive(Debug, Default)]
 pub(super) struct Diagrams {
     by_page: Mutex<HashMap<PathBuf, HashMap<String, Arc<str>>>>,
