@@ -3,7 +3,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,15 +12,44 @@ use pulldown_cmark::{Parser, html};
 use pulldown_cmark_escape::escape_html;
 
 use crate::document::markdown_options;
+use crate::watch::{DEBOUNCE, watch_file};
 
 /// Fixed, so a bookmark on a phone keeps working.
 pub const DEFAULT_PORT: u16 = 4747;
 
-/// Forbids every script, so raw HTML in a Markdown file cannot run code in the reader's browser.
-/// `default-src` does not govern the last three directives, so each closes on its own: a raw
-/// form that posts to another site, a `<base>` that moves every link, and a frame on another site.
-const PAGE_POLICY: &str =
-    "default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Runs only the server's own script, so raw HTML in a Markdown file cannot run code in the
+/// reader's browser, and lets that script reach only this server. `default-src` does not govern
+/// the last three directives, so each closes on its own: a raw form that posts to another site, a
+/// `<base>` that moves every link, and a frame on another site.
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
+     form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Fetches the page again on each save and swaps it in where the reader is.
+const LIVE_SCRIPT: &str = include_str!("live.js");
+
+/// A few readers on a few devices need one stream each, and every stream holds a thread and a file
+/// descriptor for as long as its page stays open.
+const MAX_EVENT_STREAMS: usize = 16;
+/// How often an idle event stream checks that its reader is still there, so a closed page frees
+/// its place without waiting for the next save.
+const READER_CHECK: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct Streams {
+    /// One for each open event stream. A send never blocks, so a slow reader never holds up the
+    /// file watch.
+    senders: Mutex<Vec<mpsc::Sender<()>>>,
+    open: AtomicUsize,
+}
+
+/// Gives back a place among the open event streams when its stream ends, however it ends.
+struct Place<'a>(&'a AtomicUsize);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Browsers send a request head of a few hundred bytes, so a longer one is cut off and refused
 /// rather than buffered without end.
@@ -40,6 +70,19 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
         .into();
     let file: Arc<Path> = file.into();
+    let streams = Arc::new(Streams::default());
+    let _watch = watch_file(&file, DEBOUNCE, {
+        let (streams, watched) = (Arc::clone(&streams), file.display().to_string());
+        move |change| match change {
+            Ok(()) => streams
+                .senders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|stream| stream.send(()).is_ok()),
+            Err(error) => log(format_args!("cannot watch {watched}: {error}")),
+        }
+    })
+    .map_err(io::Error::other)?;
     for connection in listener.incoming() {
         // A failed accept, such as a client that left before it was accepted, ends only that
         // connection and never the server. Out of file descriptors, every accept fails at once
@@ -52,9 +95,9 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
                 continue;
             }
         };
-        let (file, title) = (Arc::clone(&file), Arc::clone(&title));
+        let (file, title, streams) = (Arc::clone(&file), Arc::clone(&title), Arc::clone(&streams));
         let spawned = thread::Builder::new().spawn(move || {
-            if let Err(error) = answer(stream, &file, &title) {
+            if let Err(error) = answer(stream, &file, &title, &streams) {
                 log(format_args!("cannot answer a request: {error}"));
             }
         });
@@ -65,7 +108,7 @@ pub fn serve(file: &Path, port: u16, announce: impl FnOnce(u16)) -> io::Result<(
     Ok(())
 }
 
-fn answer(mut stream: TcpStream, file: &Path, title: &str) -> io::Result<()> {
+fn answer(mut stream: TcpStream, file: &Path, title: &str, streams: &Streams) -> io::Result<()> {
     stream.set_write_timeout(Some(STALL_TIMEOUT))?;
     let Some(head) = read_head(&mut stream, Instant::now() + STALL_TIMEOUT)? else {
         return Ok(());
@@ -83,12 +126,26 @@ fn answer(mut stream: TcpStream, file: &Path, title: &str) -> io::Result<()> {
     if !host.is_some_and(is_local_name) {
         return respond(&mut stream, "403 Forbidden", &[], b"Forbidden");
     }
-    if request.method != Some("GET") || request.path != Some("/") {
+    if request.method != Some("GET") {
         return respond(&mut stream, "404 Not Found", &[], b"Not found");
     }
+    match request.path {
+        Some("/") => answer_page(&mut stream, file, title),
+        Some("/live.js") => respond(
+            &mut stream,
+            "200 OK",
+            &[("Content-Type", "text/javascript; charset=utf-8")],
+            LIVE_SCRIPT.as_bytes(),
+        ),
+        Some("/events") => send_events(&mut stream, streams),
+        _ => respond(&mut stream, "404 Not Found", &[], b"Not found"),
+    }
+}
+
+fn answer_page(stream: &mut TcpStream, file: &Path, title: &str) -> io::Result<()> {
     match fs::read_to_string(file) {
         Ok(markdown) => respond(
-            &mut stream,
+            stream,
             "200 OK",
             &[
                 ("Content-Type", "text/html; charset=utf-8"),
@@ -99,12 +156,63 @@ fn answer(mut stream: TcpStream, file: &Path, title: &str) -> io::Result<()> {
         Err(error) => {
             log(format_args!("cannot read {}: {error}", file.display()));
             respond(
-                &mut stream,
+                stream,
                 "500 Internal Server Error",
                 &[],
                 b"Cannot read the file",
             )
         }
+    }
+}
+
+/// Holds the connection open and sends one `reload` event per save, until the reader leaves.
+fn send_events(stream: &mut TcpStream, streams: &Streams) -> io::Result<()> {
+    if streams.open.fetch_add(1, Ordering::SeqCst) >= MAX_EVENT_STREAMS {
+        streams.open.fetch_sub(1, Ordering::SeqCst);
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            &[],
+            b"Too many open pages",
+        );
+    }
+    let _place = Place(&streams.open);
+    let (sender, saves) = mpsc::channel();
+    // Joins before the head goes out, so a save made just after the reader connects still
+    // reaches it.
+    streams
+        .senders
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(sender);
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+          X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    )?;
+    stream.flush()?;
+    loop {
+        match saves.recv_timeout(READER_CHECK) {
+            Ok(()) => {
+                stream.write_all(b"data: reload\n\n")?;
+                stream.flush()?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if reader_left(stream)? => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+/// A reader that closed its page has sent the end of its stream, which a peek sees at once. A
+/// browser sends nothing else on an event stream.
+fn reader_left(stream: &TcpStream) -> io::Result<bool> {
+    stream.set_nonblocking(true)?;
+    let peeked = stream.peek(&mut [0; 1]);
+    stream.set_nonblocking(false)?;
+    match peeked {
+        Ok(read) => Ok(read == 0),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -156,7 +264,8 @@ fn respond(
     body: &[u8],
 ) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n",
         body.len()
     );
     for (name, value) in headers {
@@ -186,7 +295,8 @@ fn host_name(host: &str) -> &str {
 fn page(title: &str, markdown: &str) -> String {
     let mut out = String::from(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>",
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <script src=\"/live.js\" defer></script>\n<title>",
     );
     // A String never refuses a write, so the result carries no error.
     let _ = escape_html(&mut out, title);

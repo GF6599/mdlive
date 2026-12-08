@@ -76,6 +76,52 @@ impl Server {
     }
 }
 
+/// Opens the event stream and answers its head, with the stream positioned at its first event.
+fn open_events(port: u16) -> (String, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET /events HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: text/event-stream\r\n\r\n"
+    )
+    .unwrap();
+    let mut events = BufReader::new(stream);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        events.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            return (head, events);
+        }
+        head.push_str(&line);
+    }
+}
+
+/// Answers the data of the next event, or `None` when no event arrives within `wait`.
+fn next_event(events: &mut BufReader<TcpStream>, wait: Duration) -> Option<String> {
+    events.get_ref().set_read_timeout(Some(wait)).unwrap();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match events.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                if let Some(data) = line.strip_prefix("data:") {
+                    return Some(data.trim().to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -114,12 +160,12 @@ fn serves_the_file_as_html_and_reads_it_again_for_each_request() {
     assert!(body.contains("<h1>Saved again</h1>"), "{body}");
 }
 
-/// Forbids every script and every request to another site in the page.
+/// Forbids every script from the Markdown and every request to another site in the page.
 ///
 /// Why it matters: a cloned repository can carry a `<script>` in its Markdown, and the HTML
 /// writer passes raw HTML through to a browser on the local network.
 #[test]
-fn forbids_scripts_in_the_page() {
+fn forbids_scripts_from_the_markdown() {
     // Given: a server for a file with a raw script tag
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("doc.md");
@@ -128,17 +174,19 @@ fn forbids_scripts_in_the_page() {
 
     // When: the browser asks for the page
     let (head, _) = server.get("/");
-    // Then: the security policy allows no script source
-    let policy = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-security-policy")
-                .then(|| value.trim().to_owned())
-        })
+    // Then: scripts run only from the server's own files, never inline or through eval
+    let policy = header_value(&head, "content-security-policy")
         .unwrap_or_else(|| panic!("no policy in {head}"));
     assert!(policy.contains("default-src 'none'"), "{policy}");
-    assert!(!policy.contains("script-src"), "{policy}");
+    assert!(policy.contains("script-src 'self'"), "{policy}");
+    assert!(!policy.contains("unsafe-inline"), "{policy}");
+    assert!(!policy.contains("unsafe-eval"), "{policy}");
+    // And: the browser never runs a served file as a script because of its content
+    assert_eq!(
+        header_value(&head, "x-content-type-options").as_deref(),
+        Some("nosniff"),
+        "{head}"
+    );
     // And: the directives that `default-src` does not govern are closed too
     for directive in [
         "form-action 'none'",
@@ -342,4 +390,121 @@ fn serves_again_after_running_out_of_file_descriptors() {
         thread::sleep(Duration::from_millis(50));
     };
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}
+
+/// Sends an event to an open page on each save, while other pages still load.
+///
+/// Why it matters: the reader on a phone sees each save without a reload, and an event stream
+/// that holds the server would stop every later page load.
+#[test]
+fn sends_an_event_on_each_save_while_pages_still_load() {
+    // Given: a server, and a browser that listens on the event stream
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# First\n").unwrap();
+    let server = Server::start(&file);
+    let (head, mut events) = open_events(server.port);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("text/event-stream"),
+        "{head}"
+    );
+    // A file watch can replay the write made before it started, at any delay, so the stream
+    // settles before the save it waits for.
+    while next_event(&mut events, Duration::from_millis(600)).is_some() {}
+
+    // When: another browser asks for the page while the stream is open
+    let (head, body) = server.get("/");
+    // Then: it gets the page
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("<h1>First</h1>"), "{body}");
+
+    // When: the file is saved
+    fs::write(&file, "# Second\n").unwrap();
+    // Then: the open stream gets a reload event
+    assert_eq!(
+        next_event(&mut events, Duration::from_secs(5)).as_deref(),
+        Some("reload")
+    );
+}
+
+/// Loads the reload script from the server, and only from there.
+///
+/// Why it matters: the page reloads by a script the server owns, so the policy can keep every
+/// script from the Markdown blocked.
+#[test]
+fn loads_the_reload_script_from_the_server() {
+    // Given: a server for a Markdown file
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Title\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+    // Then: the page names the script by its path on the server
+    assert!(
+        body.contains("<script src=\"/live.js\" defer></script>"),
+        "{body}"
+    );
+
+    // When: the browser asks for that script
+    let (head, script) = server.get("/live.js");
+    // Then: it is JavaScript that listens on the event stream
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("text/javascript; charset=utf-8"),
+        "{head}"
+    );
+    assert!(script.contains("new EventSource(\"/events\")"), "{script}");
+}
+
+/// Refuses event streams past a limit while pages still load, and frees a stream's place when its
+/// reader leaves.
+///
+/// Why it matters: an event stream stays open for as long as its page, so a client that opens
+/// stream after stream would otherwise take every file descriptor of the server.
+#[test]
+fn limits_open_event_streams_and_frees_the_place_of_a_reader_that_left() {
+    // Given: a server for a Markdown file
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Still open\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: a client opens event streams until one is refused
+    let mut open = Vec::new();
+    let refused = loop {
+        assert!(open.len() < 100, "no stream was refused");
+        let (head, events) = open_events(server.port);
+        if !head.starts_with("HTTP/1.1 200") {
+            break head;
+        }
+        open.push(events);
+    };
+    // Then: the refusal says the server is busy
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    // And: pages still load
+    let (head, body) = server.get("/");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("Still open"), "{body}");
+
+    // When: one reader leaves
+    drop(open.pop());
+    // Then: a new reader gets a stream soon after
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (head, events) = open_events(server.port);
+        if head.starts_with("HTTP/1.1 200") {
+            drop(events);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the place never came free: {head}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
