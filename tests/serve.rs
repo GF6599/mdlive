@@ -21,6 +21,16 @@ impl Server {
         Self::spawn(command.stderr(Stdio::null()))
     }
 
+    /// Runs the server with `config_home` as its config folder.
+    fn start_with_config(file: &Path, config_home: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mdlive"));
+        command
+            .args(["--serve", "--port", "0"])
+            .arg(file)
+            .env("XDG_CONFIG_HOME", config_home);
+        Self::spawn(command.stderr(Stdio::null()))
+    }
+
     /// Runs the server under a limit of open file descriptors, with its stderr on a pipe.
     fn start_with_descriptor_limit(file: &Path, limit: u32) -> (Self, BufReader<ChildStderr>) {
         let mut command = Command::new("sh");
@@ -36,11 +46,13 @@ impl Server {
 
     fn spawn(command: &mut Command) -> Self {
         // A config folder that does not exist gives the default theme, whatever the machine holds.
-        let mut child = command
-            .env("XDG_CONFIG_HOME", "/nonexistent/mdlive-test-config")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        if !command
+            .get_envs()
+            .any(|(name, _)| name == "XDG_CONFIG_HOME")
+        {
+            command.env("XDG_CONFIG_HOME", "/nonexistent/mdlive-test-config");
+        }
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
         let address = line
@@ -807,6 +819,33 @@ fn shows_maths_as_text() {
     assert!(body.contains("x²"), "{body}");
     assert!(body.contains("$3.93 in all ($0.31 each)"), "{body}");
     assert!(body.contains("<pre class=\"math\">α + β</pre>"), "{body}");
+}
+
+/// Styles the page in the colours of the theme that the config file names.
+///
+/// Why it matters: the page on the phone reads in the same colours as the terminal.
+#[test]
+fn styles_the_page_in_the_configured_theme() {
+    // Given: a server whose config file names the Nord theme
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Notes\n").unwrap();
+    let config_home = dir.path().join("config");
+    fs::create_dir_all(config_home.join("mdlive")).unwrap();
+    fs::write(
+        config_home.join("mdlive").join("config.toml"),
+        "theme = \"nord\"\n",
+    )
+    .unwrap();
+    let server = Server::start_with_config(&file, &config_home);
+
+    // When: the browser asks for the stylesheet
+    let (_, css) = server.get("/style.css");
+
+    // Then: the page colours are the Nord colours, not the Rose Pine ones
+    let css = css.to_lowercase();
+    assert!(css.contains("--base: #2e3440;"), "{css}");
+    assert!(!css.contains("#191724"), "{css}");
 }
 
 /// Draws a Mermaid block as an SVG picture from the server, and shows a block that does not

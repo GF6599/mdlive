@@ -1,5 +1,6 @@
 mod blocks;
 mod site;
+mod style;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -17,7 +18,6 @@ use pulldown_cmark_escape::{escape_href, escape_html};
 use self::blocks::{DIAGRAM_PREFIX, Diagrams};
 use self::site::{Kind, Site};
 use crate::document::{events, fence_language};
-use crate::highlight::code_css;
 use crate::theme::Palette;
 use crate::video::video_type;
 use crate::watch::{DEBOUNCE, watch_file};
@@ -59,7 +59,7 @@ struct Served {
     site: Site,
     streams: Streams,
     diagrams: Diagrams,
-    /// The colours of the code, from the theme of the config file.
+    /// The page design in the colours of the theme of the config file.
     stylesheet: String,
 }
 
@@ -104,7 +104,7 @@ pub fn serve(
         site: Site::of(file)?,
         streams: Streams::default(),
         diagrams: Diagrams::default(),
-        stylesheet: code_css(palette),
+        stylesheet: style::stylesheet(palette),
     });
     let _watch = watch_file(file, DEBOUNCE, {
         let (served, watched) = (Arc::clone(&served), file.display().to_string());
