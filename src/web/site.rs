@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::pictures::find_on_site;
 use crate::tree::is_markdown;
@@ -18,18 +20,22 @@ const PICTURES: [(&str, &str); 6] = [
 ];
 
 /// What a file the server answers for is to a browser.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Page,
     /// A picture or a video, with its content type.
     Media(&'static str),
 }
 
-/// The folder whose files the server answers for: the repository that holds the served file, or
-/// the file's own folder outside one.
+/// The files the server answers for: the served file, and each file under its root that a page
+/// shown so far references. The root is the repository that holds the served file, or the file's
+/// own folder outside one.
 #[derive(Debug)]
 pub(super) struct Site {
     root: PathBuf,
+    /// A root can be as wide as a home folder that holds a dotfiles repository, so a file nobody
+    /// references stays private even under the root. Only `address` adds a file, after its checks.
+    referenced: Mutex<HashMap<PathBuf, Kind>>,
 }
 
 impl Site {
@@ -42,12 +48,13 @@ impl Site {
             .unwrap_or(folder);
         Ok(Self {
             root: root.to_path_buf(),
+            referenced: Mutex::new(HashMap::from([(file.clone(), Kind::Page)])),
         })
     }
 
-    /// The file a request path names, and its kind. The check runs on the path with every
-    /// symlink and every `..` resolved, so neither a link inside the root nor an address can lead
-    /// out of it.
+    /// The file a request path names, and its kind, when a page has referenced it. The path
+    /// resolves every `..` and symlink first, so it matches the file a page referenced whatever
+    /// way it spells it.
     pub(super) fn file(&self, request_path: &str) -> Option<(PathBuf, Kind)> {
         let path = request_path.split('?').next()?.strip_prefix('/')?;
         let decoded = percent_decode(path)?;
@@ -56,27 +63,35 @@ impl Site {
             .join(Path::new(OsStr::from_bytes(&decoded)))
             .canonicalize()
             .ok()?;
-        let kind = self.kind_of(&file)?;
+        let kind = *self.referenced().get(&file)?;
         Some((file, kind))
     }
 
     /// The address under the root of the file that a picture or a link in a page in `base` names,
-    /// found by the lookup rules of the terminal view. `None` when the server would not answer for
-    /// that file.
+    /// found by the lookup rules of the terminal view, from now on an address the server answers
+    /// for. `None` when the server would not answer for that file.
     pub(super) fn address(&self, base: &Path, url: &str) -> Option<String> {
         let named = match url.strip_prefix('/') {
             Some(rooted) => find_on_site(base, rooted)?,
             None => base.join(url),
         };
         let file = named.canonicalize().ok()?;
-        self.kind_of(&file)?;
-        let relative = file.strip_prefix(&self.root).ok()?.to_str()?;
-        Some(format!("/{relative}"))
+        let (kind, address) = self.served_as(&file)?;
+        self.referenced().insert(file, kind);
+        Some(address)
     }
 
-    /// A page, a picture or a video under the root that no hidden folder holds, so `.git/`, a
-    /// `.env` and every other dotfile stay private.
-    fn kind_of(&self, file: &Path) -> Option<Kind> {
+    fn referenced(&self) -> MutexGuard<'_, HashMap<PathBuf, Kind>> {
+        self.referenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The kind and the address of a file the server may answer for: a page, a picture or a video
+    /// under the root that no hidden folder holds, so `.git/`, a `.env` and every other dotfile
+    /// stay private. `file` has every symlink resolved, so a link inside the root that leads out
+    /// of it fails here.
+    fn served_as(&self, file: &Path) -> Option<(Kind, String)> {
         let relative = file.strip_prefix(&self.root).ok()?;
         let hidden = relative
             .components()
@@ -84,12 +99,12 @@ impl Site {
         if hidden || !file.is_file() {
             return None;
         }
-        if is_markdown(file) {
-            return Some(Kind::Page);
-        }
-        picture_type(file)
-            .or_else(|| video_type(file))
-            .map(Kind::Media)
+        let kind = if is_markdown(file) {
+            Kind::Page
+        } else {
+            Kind::Media(picture_type(file).or_else(|| video_type(file))?)
+        };
+        Some((kind, format!("/{}", relative.to_str()?)))
     }
 }
 
