@@ -40,7 +40,7 @@ impl Diagrams {
     }
 }
 
-fn draw_svg(source: &str) -> Result<Arc<str>, String> {
+pub(crate) fn draw_svg(source: &str) -> Result<Arc<str>, String> {
     let options = RenderOptions {
         theme: Theme {
             background: String::from("transparent"),

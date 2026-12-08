@@ -8,6 +8,7 @@ use syntect::highlighting::{
     self as syntect_style, FontStyle, ScopeSelectors, StyleModifier, Theme, ThemeItem,
     ThemeSettings,
 };
+use syntect::html::{ClassStyle, ClassedHTMLGenerator, css_for_theme_with_class_style};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
@@ -90,6 +91,29 @@ pub fn highlight(code: &str, language: &str, palette: &Palette) -> Option<Vec<Ve
         lines.push(spans);
     }
     Some(lines)
+}
+
+/// Each class of a token in a web page starts with this, so no class of the page itself clashes.
+const CLASS_STYLE: ClassStyle = ClassStyle::SpacedPrefixed { prefix: "c-" };
+
+/// The code as HTML spans whose classes name its tokens, or `None` when no grammar knows
+/// `language`. The colours live in `code_css`, so the page needs no style attribute.
+pub fn highlight_html(code: &str, language: &str) -> Option<String> {
+    if language.is_empty() {
+        return None;
+    }
+    let syntax = SYNTAXES.find_syntax_by_token(language)?;
+    let mut html = ClassedHTMLGenerator::new_with_class_style(syntax, &SYNTAXES, CLASS_STYLE);
+    for line in LinesWithEndings::from(code) {
+        html.parse_html_for_line_which_includes_newline(line).ok()?;
+    }
+    Some(html.finalize())
+}
+
+/// The stylesheet that colours `highlight_html` with the same token colours as the terminal.
+pub fn code_css(palette: &Palette) -> String {
+    // The theme is built in this module from a palette, and only a malformed theme fails here.
+    css_for_theme_with_class_style(&code_theme(palette), CLASS_STYLE).unwrap_or_default()
 }
 
 fn convert(style: syntect_style::Style) -> Style {

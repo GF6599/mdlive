@@ -1,0 +1,115 @@
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pulldown_cmark_escape::{escape_href, escape_html, escape_html_body_text};
+
+use crate::diagrams::draw_svg;
+use crate::highlight::highlight_html;
+use crate::math::{display_rows, to_unicode};
+
+/// The address of a drawn diagram starts here. No file of a repository has a hidden address, so
+/// a diagram never takes the place of one.
+pub(super) const DIAGRAM_PREFIX: &str = "/.mdlive/diagram/";
+
+/// A display formula wider than this stays on one row, which the page scrolls sideways.
+const DISPLAY_MATH_COLUMNS: usize = 100;
+
+/// The diagrams of the last version of each page shown. Drawing one takes about 20 ms, so a page
+/// shown again reuses each diagram whose source did not change, and forgets the rest.
+#[derive(Debug, Default)]
+pub(super) struct Diagrams {
+    by_page: Mutex<HashMap<PathBuf, HashMap<String, Arc<str>>>>,
+}
+
+impl Diagrams {
+    pub(super) fn svg(&self, name: &str) -> Option<Arc<str>> {
+        self.by_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find_map(|drawn| drawn.get(name).cloned())
+    }
+
+    pub(super) fn redraw(&self, page: &Path) -> Redraw<'_> {
+        let earlier = self
+            .by_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(page)
+            .cloned()
+            .unwrap_or_default();
+        Redraw {
+            diagrams: self,
+            page: page.to_path_buf(),
+            earlier,
+            drawn: HashMap::new(),
+        }
+    }
+}
+
+/// The diagrams of one page as it is shown, kept for its addresses once the page is done.
+#[derive(Debug)]
+pub(super) struct Redraw<'a> {
+    diagrams: &'a Diagrams,
+    page: PathBuf,
+    earlier: HashMap<String, Arc<str>>,
+    drawn: HashMap<String, Arc<str>>,
+}
+
+impl Redraw<'_> {
+    /// The HTML of a Mermaid block, or `None` when the block does not draw.
+    pub(super) fn block(&mut self, source: &str) -> Option<String> {
+        let mut hasher = DefaultHasher::new();
+        source.hash(&mut hasher);
+        let name = format!("{:016x}", hasher.finish());
+        let svg = match self.earlier.get(&name) {
+            Some(svg) => Arc::clone(svg),
+            None => draw_svg(source).ok()?,
+        };
+        self.drawn.insert(name.clone(), svg);
+        let mut html = String::from("<p><img class=\"diagram\" src=\"");
+        // A String never refuses a write, so the result carries no error.
+        let _ = escape_href(&mut html, &format!("{DIAGRAM_PREFIX}{name}.svg"));
+        html.push_str("\" alt=\"Mermaid diagram\"></p>\n");
+        Some(html)
+    }
+}
+
+impl Drop for Redraw<'_> {
+    fn drop(&mut self) {
+        let drawn = std::mem::take(&mut self.drawn);
+        self.diagrams
+            .by_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(std::mem::take(&mut self.page), drawn);
+    }
+}
+
+/// The HTML of a code block in `language`, or `None` when no grammar knows the language.
+pub(super) fn code(source: &str, language: &str) -> Option<String> {
+    let spans = highlight_html(source, language)?;
+    Some(format!("<pre class=\"code\"><code>{spans}</code></pre>\n"))
+}
+
+pub(super) fn inline_math(latex: &str) -> String {
+    let mut html = String::from("<span class=\"math\">");
+    // A String never refuses a write, so the results carry no error.
+    let _ = escape_html_body_text(&mut html, &to_unicode(latex));
+    html.push_str("</span>");
+    html
+}
+
+/// A display formula in a `<pre>`, so the columns of a matrix stay aligned.
+pub(super) fn display_math(latex: &str) -> String {
+    let mut html = String::from("<pre class=\"math\">");
+    // A String never refuses a write, so the result carries no error.
+    let _ = escape_html(
+        &mut html,
+        &display_rows(latex, DISPLAY_MATH_COLUMNS).join("\n"),
+    );
+    html.push_str("</pre>");
+    html
+}

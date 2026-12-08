@@ -35,7 +35,12 @@ impl Server {
     }
 
     fn spawn(command: &mut Command) -> Self {
-        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        // A config folder that does not exist gives the default theme, whatever the machine holds.
+        let mut child = command
+            .env("XDG_CONFIG_HOME", "/nonexistent/mdlive-test-config")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let stdout = child.stdout.take().unwrap();
         let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
         let address = line
@@ -742,4 +747,107 @@ fn limits_open_event_streams_and_frees_the_place_of_a_reader_that_left() {
         );
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Colours code by the theme, from a stylesheet the server sends, and never by a style attribute.
+///
+/// Why it matters: code reads as it does in the terminal, while the policy still refuses every
+/// style that the Markdown itself could carry.
+#[test]
+fn colours_code_with_the_theme() {
+    // Given: a server for a file with a Rust block, under the default theme
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "```rust,ignore\nfn main() {}\n```\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (head, body) = server.get("/");
+    // Then: the code carries classes and the page links the stylesheet
+    assert!(body.contains("<pre class=\"code\">"), "{body}");
+    assert!(body.contains("<span class=\""), "{body}");
+    assert!(!body.contains("style="), "{body}");
+    assert!(
+        body.contains("<link rel=\"stylesheet\" href=\"/style.css\">"),
+        "{body}"
+    );
+    let policy = header_value(&head, "content-security-policy").unwrap();
+    assert!(policy.contains("style-src 'self'"), "{policy}");
+
+    // When: the browser asks for the stylesheet
+    let (head, css) = server.get("/style.css");
+    // Then: it holds the keyword colour of the theme
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("text/css; charset=utf-8")
+    );
+    assert!(css.to_lowercase().contains("#31748f"), "{css}");
+}
+
+/// Shows maths as Unicode text, and reads two prices in a sentence as text, as the terminal does.
+///
+/// Why it matters: the page loads no maths script from the web, and the reader on a phone sees
+/// the formula the terminal shows.
+#[test]
+fn shows_maths_as_text() {
+    // Given: a server for a file with inline maths, two prices and a display formula
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(
+        &file,
+        "Area $x^2$. Re-reads cost $3.93 in all ($0.31 each).\n\n$$\\alpha + \\beta$$\n",
+    )
+    .unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+    // Then: the formulas show as text and the prices stay prices
+    assert!(body.contains("x²"), "{body}");
+    assert!(body.contains("$3.93 in all ($0.31 each)"), "{body}");
+    assert!(body.contains("<pre class=\"math\">α + β</pre>"), "{body}");
+}
+
+/// Draws a Mermaid block as an SVG picture from the server, and shows a block that does not
+/// parse as its source.
+///
+/// Why it matters: a diagram is the point of many design documents, and a picture keeps the
+/// diagram's own styles without letting any style or script into the page.
+#[test]
+fn draws_a_mermaid_diagram_as_a_picture() {
+    // Given: a server for a file with a diagram and a block that is no diagram
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(
+        &file,
+        "```mermaid\ngraph TD\n  A[Start] --> B[Finish]\n```\n\n\
+         ```mermaid\nthis is no diagram\n```\n",
+    )
+    .unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+    // Then: the diagram is a picture from the server
+    let address = body
+        .split("<img class=\"diagram\" src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no diagram in {body}"));
+    assert!(address.starts_with("/.mdlive/diagram/"), "{address}");
+    // And: the block that is no diagram shows as its source
+    assert!(body.contains("this is no diagram"), "{body}");
+
+    // When: the browser asks for the picture
+    let (head, svg) = server.get(address);
+    // Then: it gets the drawn diagram, which runs no script
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("image/svg+xml")
+    );
+    assert!(svg.contains("<svg") && svg.contains("Finish"), "{svg}");
+    let policy = header_value(&head, "content-security-policy").unwrap();
+    assert!(policy.contains("sandbox"), "{policy}");
 }
