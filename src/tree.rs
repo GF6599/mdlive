@@ -16,6 +16,14 @@ const MARKER: &str = "◀";
 const INDENT: usize = 2;
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
 
+pub(crate) fn is_markdown(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        MARKDOWN_EXTENSIONS
+            .iter()
+            .any(|markdown| extension.eq_ignore_ascii_case(markdown))
+    })
+}
+
 /// A folder or a Markdown file, with how deep it sits under the root.
 #[derive(Debug)]
 struct Entry {
@@ -98,12 +106,8 @@ impl Tree {
         let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut top = Folder::default();
         for found in ignore::WalkBuilder::new(root).build().flatten() {
-            let is_markdown = found.file_type().is_some_and(|kind| kind.is_file())
-                && found.path().extension().is_some_and(|extension| {
-                    MARKDOWN_EXTENSIONS
-                        .iter()
-                        .any(|markdown| extension.eq_ignore_ascii_case(markdown))
-                });
+            let is_markdown =
+                found.file_type().is_some_and(|kind| kind.is_file()) && is_markdown(found.path());
             if let (true, Ok(relative)) = (is_markdown, found.path().strip_prefix(root)) {
                 top.add(relative);
             }

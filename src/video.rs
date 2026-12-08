@@ -9,7 +9,13 @@ use std::time::Duration;
 
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
 
-const EXTENSIONS: [&str; 4] = ["mp4", "webm", "mov", "mkv"];
+/// Each kind of video mdlive plays, by extension, with the content type a browser needs for it.
+const KINDS: [(&str, &str); 4] = [
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("mov", "video/quicktime"),
+    ("mkv", "video/x-matroska"),
+];
 
 /// The longest mdlive waits for ffmpeg to send the first frame or the next frame. mdlive waits on
 /// its only thread, and ffmpeg can wait for ever on a named pipe or a stalled share. The limit
@@ -17,11 +23,15 @@ const EXTENSIONS: [&str; 4] = ["mp4", "webm", "mov", "mkv"];
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
 pub fn is_video(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        EXTENSIONS
-            .iter()
-            .any(|video| extension.eq_ignore_ascii_case(video))
-    })
+    video_type(path).is_some()
+}
+
+pub(crate) fn video_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?;
+    KINDS
+        .iter()
+        .find(|(video, _)| extension.eq_ignore_ascii_case(video))
+        .map(|&(_, kind)| kind)
 }
 
 /// The ffmpeg program on `PATH`. mdlive reads video through it, and the Homebrew cask does not

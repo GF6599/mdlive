@@ -203,19 +203,7 @@ impl Pictures {
         if absolute.exists() {
             return Some(absolute);
         }
-        for folder in self.base.ancestors() {
-            let found = SITE_ROOTS
-                .iter()
-                .map(|root| folder.join(root).join(rooted))
-                .find(|candidate| candidate.exists());
-            if found.is_some() {
-                return found;
-            }
-            if folder.join(".git").exists() {
-                break;
-            }
-        }
-        None
+        find_on_site(&self.base, rooted)
     }
 
     /// Draws a placed picture into `area` with its top left corner at `position` relative to
@@ -508,6 +496,25 @@ impl Pictures {
         self.loaded.retain(|placed, _| shown.contains(placed));
         self.pixels.retain(|placed, _| shown.contains(placed));
     }
+}
+
+/// The file that a site-root address, given without its leading `/`, names for a page in `base`:
+/// the first of `public/`, `static/` and the folder itself that holds it, in `base` and then in
+/// each folder above, up to the repository.
+pub(crate) fn find_on_site(base: &Path, rooted: &str) -> Option<PathBuf> {
+    for folder in base.ancestors() {
+        let found = SITE_ROOTS
+            .iter()
+            .map(|root| folder.join(root).join(rooted))
+            .find(|candidate| candidate.exists());
+        if found.is_some() {
+            return found;
+        }
+        if folder.join(".git").exists() {
+            break;
+        }
+    }
+    None
 }
 
 /// The folders a docs site serves from its root: Next.js and Vite use `public`, Docusaurus uses
