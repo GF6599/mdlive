@@ -1,0 +1,84 @@
+:root {
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --mono: "Agave Nerd Font", "Agave", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--base); }
+
+body {
+  font-family: var(--sans);
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 3.5rem 1.5rem 5rem;
+  font-size: 1.06rem;
+  line-height: 1.75;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (max-width: 40rem) {
+  body { padding: 1.6rem 1.15rem 3rem; font-size: 1rem; }
+}
+
+h1, h2, h3, h4, h5, h6 { font-family: var(--mono); font-weight: 700; line-height: 1.3; }
+h1 { font-size: 1.9rem; color: var(--rose); margin: 0 0 1.6rem; }
+h2 { font-size: 1.2rem; color: var(--iris); margin: 3rem 0 0.8rem; }
+h3 { font-size: 1rem; color: var(--foam); margin: 2rem 0 0.6rem; }
+h4, h5, h6 { font-size: 0.95rem; color: var(--subtle); margin: 1.6rem 0 0.5rem; }
+h2::before { content: "## "; color: var(--muted); }
+h3::before { content: "### "; color: var(--muted); }
+h4::before { content: "#### "; color: var(--muted); }
+
+a { color: var(--foam); }
+a:hover { color: var(--iris); }
+strong { font-weight: 650; }
+em { color: var(--subtle); }
+
+code { font-family: var(--mono); color: var(--gold); font-size: 0.9em; overflow-wrap: anywhere; }
+
+pre {
+  background: var(--surface);
+  border-left: 2px solid var(--pine);
+  margin: 1.4rem -1.2rem;
+  padding: 1rem 1.2rem;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+@media (max-width: 40rem) {
+  pre { margin: 1.2rem -1.15rem; }
+}
+/* A long line wraps under its own indent, so a phone never scrolls the page sideways. */
+pre code { color: var(--text); font-size: 0.85rem; white-space: pre-wrap; }
+
+.math { font-family: var(--mono); color: var(--iris); }
+
+img, video { display: block; max-width: 100%; height: auto; margin: 1.6rem auto; }
+
+blockquote {
+  margin: 1.6rem 0;
+  padding: 0 0 0 1.2rem;
+  border-left: 2px solid var(--gold);
+  color: var(--subtle);
+  font-style: italic;
+}
+
+table { display: block; overflow-x: auto; border-collapse: collapse; margin: 1.4rem 0; font-size: 0.92rem; }
+th, td { padding: 0.5rem 0.8rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--highlight-med); }
+th {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+td { font-variant-numeric: tabular-nums; }
+
+ul, ol { padding-left: 1.4rem; }
+li { margin: 0.28rem 0; }
+li::marker { color: var(--muted); }
+
+hr { border: none; border-top: 1px solid var(--highlight-med); margin: 2.4rem 0; }
