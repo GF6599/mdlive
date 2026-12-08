@@ -345,19 +345,7 @@ impl<'a> Builder<'a> {
 
     fn build(mut self, markdown: &str) -> Document {
         let mut footnote: Option<Footnote> = None;
-        for (event, range) in Parser::new_ext(markdown, markdown_options()).into_offset_iter() {
-            let event = match event {
-                // pulldown-cmark closes a formula at a dollar sign before a digit, which reads two
-                // prices in a sentence as math. VS Code's preview refuses that close, and so do we.
-                Event::InlineMath(_) if closes_before_digit(markdown, &range) => {
-                    Event::Text(markdown[range.clone()].to_string().into())
-                }
-                // Cost ratings such as $$$$ parse as an empty formula.
-                Event::InlineMath(latex) | Event::DisplayMath(latex) if latex.trim().is_empty() => {
-                    Event::Text(markdown[range.clone()].to_string().into())
-                }
-                event => event,
-            };
+        for (event, range) in events(markdown) {
             match (event, &mut footnote) {
                 (Event::Start(Tag::FootnoteDefinition(label)), _) => {
                     footnote = Some((label.to_string(), Vec::new()));
@@ -1095,12 +1083,31 @@ fn superscript(number: usize) -> String {
         .collect()
 }
 
+/// The events of a Markdown file, with each formula that is no formula read as text. Shared by the
+/// terminal page and the web page, so that both read the same maths.
+pub(crate) fn events(markdown: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    Parser::new_ext(markdown, markdown_options())
+        .into_offset_iter()
+        .map(|(event, range)| match event {
+            // pulldown-cmark closes a formula at a dollar sign before a digit, which reads two
+            // prices in a sentence as math. VS Code's preview refuses that close, and so do we.
+            Event::InlineMath(_) if closes_before_digit(markdown, &range) => {
+                (Event::Text(markdown[range.clone()].into()), range)
+            }
+            // Cost ratings such as $$$$ parse as an empty formula.
+            Event::InlineMath(latex) | Event::DisplayMath(latex) if latex.trim().is_empty() => {
+                (Event::Text(markdown[range.clone()].into()), range)
+            }
+            event => (event, range),
+        })
+}
+
 fn closes_before_digit(markdown: &str, range: &Range<usize>) -> bool {
     markdown[range.end..].starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// The language of a fence's info string, such as `rust` in `rust,ignore` or `ts title="x"`.
-fn fence_language(info: &str) -> &str {
+pub(crate) fn fence_language(info: &str) -> &str {
     info.split(|c: char| c.is_whitespace() || c == ',' || c == '{')
         .next()
         .unwrap_or_default()
