@@ -9,6 +9,27 @@ use crate::theme::Palette;
 /// The design of the page, with each colour a variable that `stylesheet` sets from the theme.
 const PAGE_STYLE: &str = include_str!("page.css");
 
+/// The Agave font of the headings and the code, by the address `page.css` gives each style.
+/// fonts/OFL.txt holds its licence, which lets a program carry the font.
+const FONTS: [(&str, &[u8]); 2] = [
+    (
+        "/.mdlive/agave-regular.ttf",
+        include_bytes!("fonts/Agave-Regular.ttf"),
+    ),
+    (
+        "/.mdlive/agave-bold.ttf",
+        include_bytes!("fonts/Agave-Bold.ttf"),
+    ),
+];
+
+/// The font at a request path, when the path names one.
+pub(super) fn font(path: &str) -> Option<&'static [u8]> {
+    FONTS
+        .iter()
+        .find(|(address, _)| *address == path)
+        .map(|(_, font)| *font)
+}
+
 /// The whole stylesheet of the page: the theme colours, the design, and the code colours.
 pub(super) fn stylesheet(palette: &Palette) -> String {
     let colours = [
