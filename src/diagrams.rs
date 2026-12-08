@@ -41,11 +41,18 @@ impl Diagrams {
 }
 
 pub(crate) fn draw_svg(source: &str) -> Result<Arc<str>, String> {
-    let options = RenderOptions {
-        theme: Theme {
+    draw_svg_in(
+        source,
+        Theme {
             background: String::from("transparent"),
             ..Theme::dark()
         },
+    )
+}
+
+pub(crate) fn draw_svg_in(source: &str, theme: Theme) -> Result<Arc<str>, String> {
+    let options = RenderOptions {
+        theme,
         ..RenderOptions::default()
     };
     mermaid_rs_renderer::render_with_options(source, options)

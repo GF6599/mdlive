@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pulldown_cmark::Alignment;
 use pulldown_cmark_escape::{escape_href, escape_html, escape_html_body_text};
 
-use crate::diagrams::draw_svg;
+use mermaid_rs_renderer::Theme;
+
+use crate::diagrams::draw_svg_in;
 use crate::highlight::highlight_html;
 use crate::math::{display_rows, to_unicode};
 
@@ -20,12 +22,20 @@ const DISPLAY_MATH_COLUMNS: usize = 100;
 /// The diagrams of the last version of each page shown. Drawing one takes about 9 ms in a release
 /// build, so a page shown again reuses each diagram whose source did not change, and forgets the
 /// rest.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Diagrams {
+    theme: Theme,
     by_page: Mutex<HashMap<PathBuf, HashMap<String, Arc<str>>>>,
 }
 
 impl Diagrams {
+    pub(super) fn new(theme: Theme) -> Self {
+        Self {
+            theme,
+            by_page: Mutex::default(),
+        }
+    }
+
     pub(super) fn svg(&self, name: &str) -> Option<Arc<str>> {
         self.by_page
             .lock()
@@ -68,7 +78,7 @@ impl Redraw<'_> {
         let name = format!("{:016x}", hasher.finish());
         let svg = match self.earlier.get(&name) {
             Some(svg) => Arc::clone(svg),
-            None => draw_svg(source).ok()?,
+            None => draw_svg_in(source, self.diagrams.theme.clone()).ok()?,
         };
         self.drawn.insert(name.clone(), svg);
         let mut html = String::from("<p><img class=\"diagram\" src=\"");

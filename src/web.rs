@@ -103,7 +103,7 @@ pub fn serve(
         file: file.canonicalize()?,
         site: Site::of(file)?,
         streams: Streams::default(),
-        diagrams: Diagrams::default(),
+        diagrams: Diagrams::new(style::diagram_theme(palette)),
         stylesheet: style::stylesheet(palette),
     });
     let _watch = watch_file(file, DEBOUNCE, {

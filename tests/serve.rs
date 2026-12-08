@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -833,14 +833,7 @@ fn styles_the_page_in_the_configured_theme() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("doc.md");
     fs::write(&file, "# Notes\n").unwrap();
-    let config_home = dir.path().join("config");
-    fs::create_dir_all(config_home.join("mdlive")).unwrap();
-    fs::write(
-        config_home.join("mdlive").join("config.toml"),
-        "theme = \"nord\"\n",
-    )
-    .unwrap();
-    let server = Server::start_with_config(&file, &config_home);
+    let server = Server::start_with_config(&file, &config_naming(dir.path(), "nord"));
 
     // When: the browser asks for the stylesheet
     let (_, css) = server.get("/style.css");
@@ -849,6 +842,34 @@ fn styles_the_page_in_the_configured_theme() {
     let css = css.to_lowercase();
     assert!(css.contains("--base: #2e3440;"), "{css}");
     assert!(!css.contains("#191724"), "{css}");
+}
+
+/// Draws each diagram in the colours of the theme that the config file names.
+///
+/// Why it matters: a diagram reads as part of the page, not as a grey box from another design.
+#[test]
+fn draws_diagrams_in_the_configured_theme() {
+    // Given: a server whose config file names the Nord theme, for a file with a diagram
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(
+        &file,
+        "```mermaid\ngraph TD\n  A[Start] --> B[Finish]\n```\n",
+    )
+    .unwrap();
+    let server = Server::start_with_config(&file, &config_naming(dir.path(), "nord"));
+
+    // When: the browser asks for the page and then for its diagram
+    let (_, body) = server.get("/");
+    let address = body
+        .split("<img class=\"diagram\" src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no diagram in {body}"));
+    let (_, svg) = server.get(address);
+
+    // Then: the boxes take the surface colour of Nord
+    assert!(svg.to_lowercase().contains("#3b4252"), "{svg}");
 }
 
 /// Aligns each table column by a class, because the policy refuses a style attribute.
@@ -922,4 +943,16 @@ fn draws_a_mermaid_diagram_as_a_picture() {
     assert!(svg.contains("<svg") && svg.contains("Finish"), "{svg}");
     let policy = header_value(&head, "content-security-policy").unwrap();
     assert!(policy.contains("sandbox"), "{policy}");
+}
+
+/// Writes a config file that names `theme` under `dir`, and answers the config folder.
+fn config_naming(dir: &Path, theme: &str) -> PathBuf {
+    let config_home = dir.join("config");
+    fs::create_dir_all(config_home.join("mdlive")).unwrap();
+    fs::write(
+        config_home.join("mdlive").join("config.toml"),
+        format!("theme = \"{theme}\"\n"),
+    )
+    .unwrap();
+    config_home
 }
