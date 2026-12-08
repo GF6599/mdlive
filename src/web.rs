@@ -31,7 +31,7 @@ pub const DEFAULT_PORT: u16 = 4747;
 /// own: a raw form that posts to another site, a `<base>` that moves every link, and a frame on
 /// another site.
 const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-     connect-src 'self'; img-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; \
+     font-src 'self'; connect-src 'self'; img-src 'self'; media-src 'self'; form-action 'none'; base-uri 'none'; \
      frame-ancestors 'none'";
 
 /// A reader can open a picture on its own, and an SVG opened that way is a document that could
@@ -170,6 +170,9 @@ fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
     let Some(path) = request.path else {
         return respond(&mut stream, "400 Bad Request", &[], b"Bad request");
     };
+    if let Some(font) = style::font(path) {
+        return respond(&mut stream, "200 OK", &[("Content-Type", "font/ttf")], font);
+    }
     match path {
         "/" => answer_page(&mut stream, served, &served.file),
         "/live.js" => respond(

@@ -872,6 +872,42 @@ fn draws_diagrams_in_the_configured_theme() {
     assert!(svg.to_lowercase().contains("#3b4252"), "{svg}");
 }
 
+/// Sends the Agave font with the page, so a device without it shows the headings and code in it.
+///
+/// Why it matters: a phone has no Agave, and the page loads nothing from the web.
+#[test]
+fn sends_the_agave_font() {
+    // Given: a server for a file
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(&file, "# Notes\n").unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page and its stylesheet
+    let (head, _) = server.get("/");
+    let (_, css) = server.get("/style.css");
+
+    // Then: the policy lets the page load a font from the server, and the stylesheet names it
+    let policy = header_value(&head, "content-security-policy").unwrap();
+    assert!(policy.contains("font-src 'self'"), "{policy}");
+    let address = css
+        .split("url(\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no font in {css}"));
+
+    // When: the browser asks for that font
+    let (head, font) = server.get_bytes(address, "");
+
+    // Then: it is a TrueType font
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("font/ttf")
+    );
+    assert!(font.starts_with(&[0x00, 0x01, 0x00, 0x00]), "{head}");
+}
+
 /// Aligns each table column by a class, because the policy refuses a style attribute.
 ///
 /// Why it matters: a column of numbers lines up on the right, as its Markdown asks.
