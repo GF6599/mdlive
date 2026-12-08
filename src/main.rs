@@ -15,12 +15,11 @@ use crossterm::terminal::{
 };
 use mdlive::config::{self, Config};
 use mdlive::{
-    DEFAULT_PORT, Flow, LinkArea, OpenFileWatch, Viewer, draw_frame, folder_of, handle_burst,
+    DEBOUNCE, DEFAULT_PORT, Flow, LinkArea, OpenFileWatch, Viewer, draw_frame, folder_of,
+    handle_burst,
 };
 use ratatui_image::picker::{Picker, ProtocolType};
 
-/// Long enough to fold the writes of one editor save into one reload, short enough to feel live.
-const DEBOUNCE: Duration = Duration::from_millis(100);
 /// How long a wait for a key lasts before the loop looks for a file change.
 const POLL: Duration = Duration::from_millis(50);
 

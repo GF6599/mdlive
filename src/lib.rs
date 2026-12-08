@@ -53,7 +53,7 @@ use crate::search::{Match, find_all};
 use crate::theme::Palette;
 use crate::tree::{Tree, root_of};
 pub use crate::video::find_ffmpeg;
-pub use crate::watch::{FileWatch, OpenFileWatch, watch_file};
+pub use crate::watch::{DEBOUNCE, FileWatch, OpenFileWatch, watch_file};
 pub use crate::web::{DEFAULT_PORT, serve};
 use crate::which_key::Popup;
 
