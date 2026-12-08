@@ -60,6 +60,25 @@ impl Server {
         self.try_get_as(target, host).unwrap()
     }
 
+    /// Sends a GET with `headers`, each line ending in CRLF, and answers the head and the raw body.
+    fn get_bytes(&self, target: &str, headers: &str) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: localhost:{}\r\n{headers}Connection: close\r\n\r\n",
+            self.port
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("no head in {response:?}"));
+        let head = String::from_utf8(response[..end].to_vec()).unwrap();
+        (head, response[end + 4..].to_vec())
+    }
+
     fn try_get_as(&self, target: &str, host: &str) -> io::Result<(String, String)> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
         write!(
@@ -233,23 +252,228 @@ fn refuses_a_browser_that_came_by_another_domain_name() {
     }
 }
 
-/// Answers 404 for every path but `/`, so the server shows only the file it was given.
-#[test]
-fn answers_not_found_for_any_other_path() {
-    // Given: a server for a file next to another file
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("doc.md");
-    fs::write(&file, "# Title\n").unwrap();
-    fs::write(dir.path().join("secret.md"), "# Secret\n").unwrap();
-    let server = Server::start(&file);
+/// A repository with a page in `docs/`, its pictures by each lookup rule, a video, a linked page,
+/// files that must stay private, and a file outside the repository.
+struct Repository {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    outside: std::path::PathBuf,
+}
 
-    for target in ["/secret.md", "/doc.md", "/../secret.md"] {
-        // When: the browser asks for another path
-        let (head, body) = server.get(target);
-        // Then: the answer is 404 and shows no file
-        assert!(head.starts_with("HTTP/1.1 404"), "{target}: {head}");
-        assert!(!body.contains("Secret"), "{target}: {body}");
+impl Repository {
+    fn new() -> Self {
+        // The default name starts with a dot, and a hidden folder around the outside files would
+        // keep them private for the wrong reason.
+        let dir = tempfile::Builder::new().prefix("serve-").tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        for folder in [".git", "docs/img", "public/diagrams", "shared", "src"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            root.join("docs/doc.md"),
+            "# Guide\n\n![beside](img/a.png)\n\n![site root](/diagrams/b.svg)\n\n\
+             ![above](../shared/c.gif)\n\n![clip](clip.mp4)\n\n[next](other.md#part)\n",
+        )
+        .unwrap();
+        fs::write(root.join("docs/other.md"), "# Other page\n").unwrap();
+        fs::write(root.join("docs/img/a.png"), b"\x89PNG picture a").unwrap();
+        fs::write(
+            root.join("public/diagrams/b.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        fs::write(root.join("shared/c.gif"), b"GIF89a picture c").unwrap();
+        fs::write(root.join("docs/clip.mp4"), b"0123456789").unwrap();
+        fs::write(root.join(".env"), "TOKEN=secret-token\n").unwrap();
+        fs::write(root.join(".git/config"), "[secret-config]\n").unwrap();
+        fs::write(root.join(".git/notes.md"), "# secret-notes\n").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {} // secret-source\n").unwrap();
+        fs::write(outside.join("outside.md"), "# secret-outside\n").unwrap();
+        fs::write(outside.join("outside.png"), "secret-outside-picture").unwrap();
+        std::os::unix::fs::symlink(outside.join("outside.png"), root.join("docs/link.png"))
+            .unwrap();
+        Self {
+            _dir: dir,
+            root,
+            outside,
+        }
     }
+
+    fn page(&self) -> std::path::PathBuf {
+        self.root.join("docs/doc.md")
+    }
+}
+
+/// Shows each picture the terminal view would find, from its address under the repository, and
+/// keeps every file a runnable document.
+///
+/// Why it matters: a page on a phone that cannot load the pictures beside the Markdown shows a
+/// different document from the one in the terminal.
+#[test]
+fn shows_the_pictures_the_terminal_view_finds() {
+    // Given: a server for a page with a picture beside it, one at the site root, and one above it
+    let repository = Repository::new();
+    let server = Server::start(&repository.page());
+
+    // When: the browser asks for the page
+    let (head, body) = server.get("/");
+    // Then: each picture points at its file under the repository
+    for address in [
+        "src=\"/docs/img/a.png\"",
+        "src=\"/public/diagrams/b.svg\"",
+        "src=\"/shared/c.gif\"",
+    ] {
+        assert!(body.contains(address), "{address}: {body}");
+    }
+    // And: the page may load pictures from the server only
+    let policy = header_value(&head, "content-security-policy").unwrap();
+    assert!(policy.contains("img-src 'self'"), "{policy}");
+
+    for (address, kind, file) in [
+        ("/docs/img/a.png", "image/png", "docs/img/a.png"),
+        (
+            "/public/diagrams/b.svg",
+            "image/svg+xml",
+            "public/diagrams/b.svg",
+        ),
+        ("/shared/c.gif", "image/gif", "shared/c.gif"),
+    ] {
+        // When: the browser asks for the picture
+        let (head, bytes) = server.get_bytes(address, "");
+        // Then: it gets the file as that kind of picture
+        assert!(head.starts_with("HTTP/1.1 200"), "{address}: {head}");
+        assert_eq!(header_value(&head, "content-type").as_deref(), Some(kind));
+        assert_eq!(bytes, fs::read(repository.root.join(file)).unwrap());
+        // And: the file runs no script when a reader opens it on its own
+        let policy = header_value(&head, "content-security-policy").unwrap();
+        assert!(policy.contains("sandbox"), "{address}: {policy}");
+    }
+}
+
+/// Opens a linked Markdown file as a page of its own.
+///
+/// Why it matters: documentation spreads over several files, and a reader on a phone follows its
+/// links the way the terminal view does.
+#[test]
+fn opens_a_linked_markdown_file_as_a_page() {
+    // Given: a server for a page that links to the page beside it
+    let repository = Repository::new();
+    let server = Server::start(&repository.page());
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+    // Then: the link points at the other page under the repository, with its fragment
+    assert!(body.contains("href=\"/docs/other.md#part\""), "{body}");
+
+    // When: the reader follows the link
+    let (head, body) = server.get("/docs/other.md");
+    // Then: the other file shows as a page
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("<h1>Other page</h1>"), "{body}");
+    assert!(body.contains("<title>other.md</title>"), "{body}");
+}
+
+/// Answers 404 for every address outside the repository, every hidden file, every file that is
+/// neither a page nor a picture nor a video, and every address that does not decode.
+///
+/// Why it matters: anybody on the network can ask for any address, and a key, a `.env` or a
+/// source file must stay on the machine.
+#[test]
+fn refuses_every_file_outside_the_repository_or_of_another_kind() {
+    // Given: a server for a page in a repository that holds private files
+    let repository = Repository::new();
+    let server = Server::start(&repository.page());
+    let outside = repository.outside.join("outside.md");
+
+    let leaked = [
+        "/../outside/outside.md".to_owned(),
+        "/%2e%2e/outside/outside.md".to_owned(),
+        "/docs/%2E%2E/%2e%2e/outside/outside.md".to_owned(),
+        format!("/{}", outside.display()),
+        format!("/{}", outside.display().to_string().replace('/', "%2F")),
+        "/docs/link.png".to_owned(),
+        "/.env".to_owned(),
+        "/.git/config".to_owned(),
+        "/.git/notes.md".to_owned(),
+        "/src/main.rs".to_owned(),
+        "/docs/%zz.md".to_owned(),
+        "/docs/missing.md".to_owned(),
+        "/docs".to_owned(),
+    ]
+    .iter()
+    .filter_map(|target| {
+        // When: a client asks for the address
+        let (head, body) = server.get_bytes(target, "");
+        let leaked =
+            !head.starts_with("HTTP/1.1 404") || String::from_utf8_lossy(&body).contains("secret");
+        leaked.then(|| format!("{target}: {}", head.lines().next().unwrap_or_default()))
+    })
+    .collect::<Vec<_>>();
+    // Then: each gets 404 and nothing of any file
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}
+
+/// Plays a video in the page, and sends it in the byte ranges a browser asks for.
+///
+/// Why it matters: Safari on the iPhone plays a video only from a server that answers byte ranges.
+#[test]
+fn plays_a_video_in_byte_ranges() {
+    // Given: a server for a page with a ten-byte video
+    let repository = Repository::new();
+    let server = Server::start(&repository.page());
+
+    // When: the browser asks for the page
+    let (head, body) = server.get("/");
+    // Then: the page plays the video from its address under the repository
+    assert!(
+        body.contains("<video controls preload=\"metadata\" src=\"/docs/clip.mp4\""),
+        "{body}"
+    );
+    let policy = header_value(&head, "content-security-policy").unwrap();
+    assert!(policy.contains("media-src 'self'"), "{policy}");
+
+    // When: the browser asks for the whole video
+    let (head, bytes) = server.get_bytes("/docs/clip.mp4", "");
+    // Then: it gets every byte, and learns that it may ask for ranges
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        header_value(&head, "accept-ranges").as_deref(),
+        Some("bytes")
+    );
+    assert_eq!(bytes, b"0123456789");
+
+    for (range, content_range, part) in [
+        ("bytes=2-5", "bytes 2-5/10", &b"2345"[..]),
+        ("bytes=7-", "bytes 7-9/10", &b"789"[..]),
+        ("bytes=-3", "bytes 7-9/10", &b"789"[..]),
+        ("bytes=8-99", "bytes 8-9/10", &b"89"[..]),
+    ] {
+        // When: the browser asks for a range
+        let (head, bytes) = server.get_bytes("/docs/clip.mp4", &format!("Range: {range}\r\n"));
+        // Then: it gets those bytes and where they sit in the file
+        assert!(head.starts_with("HTTP/1.1 206"), "{range}: {head}");
+        assert_eq!(
+            header_value(&head, "content-range").as_deref(),
+            Some(content_range),
+            "{range}"
+        );
+        assert_eq!(bytes, part, "{range}");
+    }
+
+    // When: the browser asks for a range past the end
+    let (head, _) = server.get_bytes("/docs/clip.mp4", "Range: bytes=10-\r\n");
+    // Then: it learns the size and gets no bytes
+    assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+    assert_eq!(
+        header_value(&head, "content-range").as_deref(),
+        Some("bytes */10")
+    );
 }
 
 /// Refuses a folder for `--serve`, with a message that names the problem.
