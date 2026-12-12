@@ -3,6 +3,8 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -35,11 +37,12 @@ pub(super) enum Kind {
 
 /// The files the server answers for: the served file, and each file under its root that a page
 /// shown so far references. The root is the repository that holds the served file, or the file's
-/// own folder outside one.
+/// own folder outside one. The site holds the root open and takes its path from it on each
+/// request, so a rename of the root moves the site with it.
 #[derive(Debug)]
 pub(super) struct Site {
-    root: PathBuf,
     directory: File,
+    /// Relative to the root, as is each shown page.
     entry: PathBuf,
     shown: Mutex<HashSet<PathBuf>>,
 }
@@ -63,21 +66,26 @@ impl Site {
                 )?);
             }
         }
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
         let site = Self {
-            root: root.to_owned(),
             directory,
-            entry,
+            entry: entry.strip_prefix(root).map_err(|_| denied())?.to_owned(),
             shown: Mutex::default(),
         };
-        site.open(&site.entry)?;
+        site.open(&site.root().ok_or_else(denied)?.join(&site.entry))?;
         Ok(site)
+    }
+
+    fn root(&self) -> Option<PathBuf> {
+        held_path(&self.directory).ok()
     }
 
     /// Each component is opened relative to a directory already held. A rename between
     /// resolving a reference and reading it cannot redirect an open through a symlink.
     pub(super) fn open(&self, path: &Path) -> io::Result<File> {
         let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-        let relative = path.strip_prefix(&self.root).map_err(|_| denied())?;
+        let root = self.root().ok_or_else(denied)?;
+        let relative = path.strip_prefix(&root).map_err(|_| denied())?;
         let mut directory = None;
         let mut components = relative.components().peekable();
         while let Some(Component::Normal(name)) = components.next() {
@@ -103,10 +111,15 @@ impl Site {
     }
 
     pub(super) fn mark_shown(&self, path: &Path) {
-        self.shown
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_owned());
+        let Some(root) = self.root() else {
+            return;
+        };
+        if let Ok(relative) = path.strip_prefix(root) {
+            self.shown
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(relative.to_owned());
+        }
     }
 
     /// Follows current links through pages a reader has opened. Cycles do not grant
@@ -117,8 +130,9 @@ impl Site {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let root = self.root()?;
         let mut seen = HashSet::new();
-        let mut pending = vec![(self.entry.clone(), Kind::Page)];
+        let mut pending = vec![(root.join(&self.entry), Kind::Page)];
         while let Some((path, kind)) = pending.pop() {
             if !seen.insert(path.clone()) {
                 continue;
@@ -126,7 +140,11 @@ impl Site {
             if let Some(result) = visit(&path, kind) {
                 return Some(result);
             }
-            if kind != Kind::Page || !shown.contains(&path) {
+            if kind != Kind::Page
+                || !path
+                    .strip_prefix(&root)
+                    .is_ok_and(|relative| shown.contains(relative))
+            {
                 continue;
             }
             let Some(markdown) = self.open(&path).and_then(io::read_to_string).ok() else {
@@ -134,7 +152,8 @@ impl Site {
             };
             let base = path.parent()?;
             for event in web_events(&markdown) {
-                if let Some(target) = reference(&event).and_then(|url| self.resolve(base, url))
+                if let Some(target) =
+                    reference(&event).and_then(|url| self.resolve(&root, base, url))
                     && (!matches!(event, Event::Html(_) | Event::InlineHtml(_))
                         || video_type(&target.0).is_some())
                 {
@@ -147,16 +166,16 @@ impl Site {
 
     pub(super) fn file(&self, request_path: &str) -> Option<(PathBuf, Kind, File)> {
         let path = request_path.split('?').next()?.strip_prefix('/')?;
+        let root = self.root()?;
         let target = if path.is_empty() {
-            self.entry.clone()
+            root.join(&self.entry)
         } else {
             let decoded = percent_decode(path)?;
-            self.root
-                .join(Path::new(OsStr::from_bytes(&decoded)))
+            root.join(Path::new(OsStr::from_bytes(&decoded)))
                 .canonicalize()
                 .ok()?
         };
-        if !target.starts_with(&self.root) {
+        if !target.starts_with(&root) {
             return None;
         }
         self.find(|file, kind| {
@@ -170,9 +189,10 @@ impl Site {
     }
 
     pub(super) fn address(&self, base: &Path, url: &str) -> Option<String> {
-        let (file, _) = self.resolve(base, url)?;
+        let root = self.root()?;
+        let (file, _) = self.resolve(&root, base, url)?;
         let mut address = String::from("/");
-        for &byte in file.strip_prefix(&self.root).ok()?.as_os_str().as_bytes() {
+        for &byte in file.strip_prefix(&root).ok()?.as_os_str().as_bytes() {
             if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
                 address.push(char::from(byte));
             } else {
@@ -182,7 +202,7 @@ impl Site {
         Some(address)
     }
 
-    fn resolve(&self, base: &Path, url: &str) -> Option<(PathBuf, Kind)> {
+    fn resolve(&self, root: &Path, base: &Path, url: &str) -> Option<(PathBuf, Kind)> {
         let url = url.split(['#', '?']).next()?;
         if url.is_empty() || url.starts_with("//") || crate::scheme_of(url).is_some() {
             return None;
@@ -195,7 +215,7 @@ impl Site {
             base.join(path)
         };
         let file = named.canonicalize().ok()?;
-        let relative = file.strip_prefix(&self.root).ok()?;
+        let relative = file.strip_prefix(root).ok()?;
         if relative
             .components()
             .any(|c| c.as_os_str().as_bytes().starts_with(b"."))
@@ -210,6 +230,17 @@ impl Site {
         };
         Some((file, kind))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn held_path(directory: &File) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+#[cfg(target_vendor = "apple")]
+fn held_path(directory: &File) -> io::Result<PathBuf> {
+    let path = rustix::fs::getpath(directory)?;
+    Ok(PathBuf::from(OsStr::from_bytes(path.as_bytes())))
 }
 
 fn picture_type(path: &Path) -> Option<&'static str> {
