@@ -25,7 +25,13 @@ const DISPLAY_MATH_COLUMNS: usize = 100;
 #[derive(Debug)]
 pub(super) struct Diagrams {
     theme: Theme,
-    by_page: Mutex<HashMap<PathBuf, HashMap<String, Arc<str>>>>,
+    by_page: Mutex<HashMap<PathBuf, Arc<PageDiagrams>>>,
+}
+
+#[derive(Debug)]
+struct PageDiagrams {
+    markdown: String,
+    drawn: HashMap<String, Arc<str>>,
 }
 
 impl Diagrams {
@@ -36,25 +42,35 @@ impl Diagrams {
         }
     }
 
-    pub(super) fn svg(&self, name: &str) -> Option<Arc<str>> {
-        self.by_page
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .find_map(|drawn| drawn.get(name).cloned())
+    pub(super) fn svg(&self, name: &str, site: &super::Site) -> Option<Arc<str>> {
+        site.find(|path, kind| {
+            if kind != super::Kind::Page {
+                return None;
+            }
+            let page = self
+                .by_page
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(path)
+                .cloned()?;
+            let svg = page.drawn.get(name)?;
+            let current = std::io::read_to_string(site.open(path).ok()?).ok()?;
+            (current == page.markdown).then(|| Arc::clone(svg))
+        })
     }
 
-    pub(super) fn redraw(&self, page: &Path) -> Redraw<'_> {
+    pub(super) fn redraw<'a>(&'a self, page: &Path, markdown: &'a str) -> Redraw<'a> {
         let earlier = self
             .by_page
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(page)
-            .cloned()
+            .map(|page| page.drawn.clone())
             .unwrap_or_default();
         Redraw {
             diagrams: self,
             page: page.to_path_buf(),
+            markdown,
             earlier,
             drawn: HashMap::new(),
         }
@@ -66,6 +82,7 @@ impl Diagrams {
 pub(super) struct Redraw<'a> {
     diagrams: &'a Diagrams,
     page: PathBuf,
+    markdown: &'a str,
     earlier: HashMap<String, Arc<str>>,
     drawn: HashMap<String, Arc<str>>,
 }
@@ -92,11 +109,22 @@ impl Redraw<'_> {
 impl Drop for Redraw<'_> {
     fn drop(&mut self) {
         let drawn = std::mem::take(&mut self.drawn);
-        self.diagrams
+        let mut pages = self
+            .diagrams
             .by_page
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(std::mem::take(&mut self.page), drawn);
+            .unwrap_or_else(PoisonError::into_inner);
+        if drawn.is_empty() {
+            pages.remove(&self.page);
+        } else {
+            pages.insert(
+                std::mem::take(&mut self.page),
+                Arc::new(PageDiagrams {
+                    markdown: self.markdown.to_owned(),
+                    drawn,
+                }),
+            );
+        }
     }
 }
 

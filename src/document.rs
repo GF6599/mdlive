@@ -1141,24 +1141,62 @@ fn video_paragraph(spans: &[Run]) -> Option<String> {
 /// The address of the video in HTML that is one whole video element, from the `src` of the video
 /// tag or of the first `source` tag inside it. CommonMark makes a video element on one line a
 /// paragraph of inline HTML, and one over several lines a block of HTML, so both come here. The
-/// lowercase copy keeps the byte offsets of the HTML, so the address keeps its own case.
-fn video_source(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let element = lower.trim();
-    if !element.starts_with("<video") || !element.ends_with("</video>") {
+/// address range lets the browser keep the other attributes when it rewrites the path.
+pub(crate) fn video_source_range(html: &str) -> Option<Range<usize>> {
+    let element = html.trim();
+    let (body, close) = element.split_at_checked(element.len().checked_sub(8)?)?;
+    if !close.eq_ignore_ascii_case("</video>") {
         return None;
     }
-    let (at, _) = lower
-        .match_indices("src=")
-        .find(|&(at, _)| lower[..at].ends_with(char::is_whitespace))?;
-    let value = &html[at + "src=".len()..];
-    let address = match value.chars().next()? {
-        quote @ ('"' | '\'') => value[1..].split(quote).next()?,
-        _ => value
-            .split(|c: char| c.is_whitespace() || c == '>')
-            .next()?,
-    };
-    (!address.is_empty()).then(|| address.to_string())
+    let mut tag = body;
+    for name in ["<video", "<source"] {
+        let (start, mut rest) = tag.split_at_checked(name.len())?;
+        if !start.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>') {
+            return None;
+        }
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(tail) = rest.strip_prefix('>') {
+                tag = tail.trim_start();
+                break;
+            }
+            let end =
+                rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '>'))?;
+            if end == 0 {
+                return None;
+            }
+            let attribute = &rest[..end];
+            rest = rest[end..].trim_start();
+            let Some(value) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let value = value.trim_start();
+            let (value, end, closing) = match value.chars().next()? {
+                quote @ ('"' | '\'') => {
+                    let value = &value[1..];
+                    (value, value.find(quote)?, 1)
+                }
+                _ => (
+                    value,
+                    value.find(|c: char| c.is_ascii_whitespace() || c == '>')?,
+                    0,
+                ),
+            };
+            if attribute.eq_ignore_ascii_case("src") {
+                let at = html.trim_end().len() - close.len() - value.len();
+                return (end > 0).then_some(at..at + end);
+            }
+            rest = &value[end + closing..];
+        }
+    }
+    None
+}
+
+fn video_source(html: &str) -> Option<String> {
+    Some(html[video_source_range(html)?].to_owned())
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
