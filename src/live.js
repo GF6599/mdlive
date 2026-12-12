@@ -1,5 +1,5 @@
 // Served at /live.js. The page policy runs no other script.
-const events = new EventSource("/events");
+const events = new EventSource("/events?" + location.pathname);
 
 events.addEventListener("message", async () => {
   const response = await fetch(location.pathname, { cache: "no-store" });

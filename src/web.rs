@@ -2,13 +2,14 @@ mod blocks;
 mod site;
 mod style;
 
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use pulldown_cmark_escape::{escape_href, escape_html};
 
 use self::blocks::{DIAGRAM_PREFIX, Diagrams};
 use self::site::{Kind, Site};
-use crate::document::{events, fence_language};
+use crate::document::{events, fence_language, video_source_range};
 use crate::theme::Palette;
 use crate::video::video_type;
 use crate::watch::{DEBOUNCE, watch_file};
@@ -54,21 +55,22 @@ const READER_CHECK: Duration = Duration::from_secs(1);
 /// What every request thread shares.
 #[derive(Debug)]
 struct Served {
-    /// The file `/` shows.
-    file: PathBuf,
     site: Site,
-    streams: Streams,
+    open_streams: AtomicUsize,
     diagrams: Diagrams,
     /// The page design in the colours of the theme of the config file.
     stylesheet: String,
 }
 
-#[derive(Debug, Default)]
-struct Streams {
-    /// One for each open event stream. A send never blocks, so a slow reader never holds up the
-    /// file watch.
-    senders: Mutex<Vec<mpsc::Sender<()>>>,
-    open: AtomicUsize,
+impl Served {
+    fn new(file: &Path, palette: &Palette) -> io::Result<Self> {
+        Ok(Self {
+            site: Site::of(file)?,
+            open_streams: AtomicUsize::default(),
+            diagrams: Diagrams::new(style::diagram_theme(palette)),
+            stylesheet: style::stylesheet(palette),
+        })
+    }
 }
 
 /// Gives back a place among the open event streams when its stream ends, however it ends.
@@ -98,27 +100,8 @@ pub fn serve(
     announce: impl FnOnce(u16),
 ) -> io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
+    let served = Arc::new(Served::new(file, palette)?);
     announce(listener.local_addr()?.port());
-    let served = Arc::new(Served {
-        file: file.canonicalize()?,
-        site: Site::of(file)?,
-        streams: Streams::default(),
-        diagrams: Diagrams::new(style::diagram_theme(palette)),
-        stylesheet: style::stylesheet(palette),
-    });
-    let _watch = watch_file(file, DEBOUNCE, {
-        let (served, watched) = (Arc::clone(&served), file.display().to_string());
-        move |change| match change {
-            Ok(()) => served
-                .streams
-                .senders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|stream| stream.send(()).is_ok()),
-            Err(error) => log(format_args!("cannot watch {watched}: {error}")),
-        }
-    })
-    .map_err(io::Error::other)?;
     for connection in listener.incoming() {
         // A failed accept, such as a client that left before it was accepted, ends only that
         // connection and never the server. Out of file descriptors, every accept fails at once
@@ -174,7 +157,6 @@ fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
         return respond(&mut stream, "200 OK", &[("Content-Type", "font/ttf")], font);
     }
     match path {
-        "/" => answer_page(&mut stream, served, &served.file),
         "/live.js" => respond(
             &mut stream,
             "200 OK",
@@ -187,12 +169,20 @@ fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
             &[("Content-Type", "text/css; charset=utf-8")],
             served.stylesheet.as_bytes(),
         ),
-        "/events" => send_events(&mut stream, &served.streams),
+        path if path == "/events" || path.starts_with("/events?") => {
+            let page = path.strip_prefix("/events?").unwrap_or("/");
+            match served.site.file(page) {
+                Some((path, Kind::Page, _)) => {
+                    send_events(&mut stream, &served.open_streams, &path)
+                }
+                _ => respond(&mut stream, "404 Not Found", &[], b"Not found"),
+            }
+        }
         _ if path.starts_with(DIAGRAM_PREFIX) => {
             let svg = path
                 .strip_prefix(DIAGRAM_PREFIX)
                 .and_then(|rest| rest.strip_suffix(".svg"))
-                .and_then(|name| served.diagrams.svg(name));
+                .and_then(|name| served.diagrams.svg(name, &served.site));
             match svg {
                 Some(svg) => respond(
                     &mut stream,
@@ -207,15 +197,22 @@ fn answer(mut stream: TcpStream, served: &Served) -> io::Result<()> {
             }
         }
         _ => match served.site.file(path) {
-            Some((file, Kind::Page)) => answer_page(&mut stream, served, &file),
-            Some((file, Kind::Media(kind))) => send_file(&mut stream, &file, kind, header("range")),
+            Some((file, Kind::Page, opened)) => answer_page(&mut stream, served, &file, opened),
+            Some((_, Kind::Media(kind), opened)) => {
+                send_file(&mut stream, opened, kind, header("range"))
+            }
             None => respond(&mut stream, "404 Not Found", &[], b"Not found"),
         },
     }
 }
 
-fn answer_page(stream: &mut TcpStream, served: &Served, file: &Path) -> io::Result<()> {
-    match fs::read_to_string(file) {
+fn answer_page(
+    stream: &mut TcpStream,
+    served: &Served,
+    file: &Path,
+    opened: File,
+) -> io::Result<()> {
+    match io::read_to_string(opened) {
         Ok(markdown) => respond(
             stream,
             "200 OK",
@@ -240,11 +237,10 @@ fn answer_page(stream: &mut TcpStream, served: &Served, file: &Path) -> io::Resu
 /// Sends a picture or a video from the disk, whole or in the one byte range the browser asks for.
 fn send_file(
     stream: &mut TcpStream,
-    file: &Path,
+    mut opened: File,
     kind: &str,
     range: Option<&str>,
 ) -> io::Result<()> {
-    let mut opened = File::open(file)?;
     let size = opened.metadata()?.len();
     let mut headers = vec![
         ("Content-Type", kind.to_owned()),
@@ -306,9 +302,9 @@ fn wanted(range: &str, size: u64) -> Wanted {
 }
 
 /// Holds the connection open and sends one `reload` event per save, until the reader leaves.
-fn send_events(stream: &mut TcpStream, streams: &Streams) -> io::Result<()> {
-    if streams.open.fetch_add(1, Ordering::SeqCst) >= MAX_EVENT_STREAMS {
-        streams.open.fetch_sub(1, Ordering::SeqCst);
+fn send_events(stream: &mut TcpStream, open: &AtomicUsize, file: &Path) -> io::Result<()> {
+    if open.fetch_add(1, Ordering::SeqCst) >= MAX_EVENT_STREAMS {
+        open.fetch_sub(1, Ordering::SeqCst);
         return respond(
             stream,
             "503 Service Unavailable",
@@ -316,15 +312,26 @@ fn send_events(stream: &mut TcpStream, streams: &Streams) -> io::Result<()> {
             b"Too many open pages",
         );
     }
-    let _place = Place(&streams.open);
-    let (sender, saves) = mpsc::channel();
-    // Joins before the head goes out, so a save made just after the reader connects still
-    // reaches it.
-    streams
-        .senders
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(sender);
+    let _place = Place(open);
+    let (sender, saves) = mpsc::sync_channel(1);
+    let watched = file.display().to_string();
+    let _watch = match watch_file(file, DEBOUNCE, move |change| match change {
+        Ok(()) => {
+            let _ = sender.try_send(());
+        }
+        Err(error) => log(format_args!("cannot watch {watched}: {error}")),
+    }) {
+        Ok(watch) => watch,
+        Err(error) => {
+            log(format_args!("cannot watch {}: {error}", file.display()));
+            return respond(
+                stream,
+                "503 Service Unavailable",
+                &[],
+                b"Cannot watch the page",
+            );
+        }
+    };
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
@@ -445,6 +452,7 @@ fn host_name(host: &str) -> &str {
 /// for pointed at that file's address, each video as a player, code in colour, maths as text and
 /// each Mermaid block as a picture.
 fn page(served: &Served, file: &Path, markdown: &str) -> String {
+    served.site.mark_shown(file);
     let title = file
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -466,14 +474,107 @@ fn page(served: &Served, file: &Path, markdown: &str) -> String {
     out
 }
 
+/// CommonMark can split one HTML video across inline tags or block lines.
+fn web_events(markdown: &str) -> impl Iterator<Item = Event<'_>> {
+    let mut events = events(markdown).map(|(event, _)| event).peekable();
+    std::iter::from_fn(move || {
+        let first = events.next()?;
+        let (Event::Html(raw) | Event::InlineHtml(raw)) = &first else {
+            return Some(first);
+        };
+        if !raw
+            .trim_start()
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("<video"))
+        {
+            return Some(first);
+        }
+        let mut element = raw.to_string();
+        while !element
+            .trim_end()
+            .as_bytes()
+            .last_chunk::<8>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b"</video>"))
+        {
+            match events.peek() {
+                Some(Event::Html(tag) | Event::InlineHtml(tag)) => element.push_str(tag),
+                Some(Event::SoftBreak) => element.push('\n'),
+                _ => break,
+            }
+            events.next();
+        }
+        Some(if matches!(first, Event::Html(_)) {
+            Event::Html(element.into())
+        } else {
+            Event::InlineHtml(element.into())
+        })
+    })
+}
+
+fn reference<'a>(event: &'a Event<'_>) -> Option<&'a str> {
+    match event {
+        Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => Some(dest_url),
+        Event::Html(raw) | Event::InlineHtml(raw) => Some(&raw[video_source_range(raw)?]),
+        _ => None,
+    }
+}
+
 fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str) -> Vec<Event<'a>> {
     let site = &served.site;
-    let mut diagrams = served.diagrams.redraw(file);
+    let mut diagrams = served.diagrams.redraw(file, markdown);
     let mut table = blocks::Table::default();
     let mut out = Vec::new();
-    let mut parser = events(markdown).map(|(event, _)| event);
+    let mut parser = web_events(markdown);
+    let mut heading_start = None;
+    let mut anchors: HashMap<String, usize> = HashMap::new();
     while let Some(event) = parser.next() {
         match event {
+            Event::Start(Tag::Heading { .. }) => {
+                heading_start = Some(out.len());
+                out.push(event);
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(start) = heading_start.take() {
+                    let mut text = String::new();
+                    for inner in &out[start + 1..] {
+                        match inner {
+                            Event::Text(value) | Event::Code(value) => text.push_str(value),
+                            Event::SoftBreak | Event::HardBreak => text.push(' '),
+                            _ => {}
+                        }
+                    }
+                    let base = crate::heading_anchor(&text);
+                    let mut anchor = base.clone();
+                    if anchors.contains_key(&base) {
+                        let mut suffix = anchors[&base];
+                        loop {
+                            suffix += 1;
+                            anchor = format!("{base}-{suffix}");
+                            if !anchors.contains_key(&anchor) {
+                                break;
+                            }
+                        }
+                        anchors.insert(base, suffix);
+                    }
+                    anchors.insert(anchor.clone(), 0);
+                    if let Event::Start(Tag::Heading { id, .. }) = &mut out[start] {
+                        *id = Some(anchor.into());
+                    }
+                }
+                out.push(event);
+            }
+            Event::Html(ref raw) | Event::InlineHtml(ref raw) => {
+                if let Some(range) = video_source_range(raw)
+                    && let Some(address) = site.address(base, &raw[range.clone()])
+                    && video_type(Path::new(&address)).is_some()
+                {
+                    let mut element = raw.to_string();
+                    element.replace_range(range, &address);
+                    out.push(Event::Html(element.into()));
+                } else {
+                    out.push(event);
+                }
+            }
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
@@ -661,5 +762,134 @@ mod tests {
         ] {
             assert_eq!(wanted(header, size), expected, "{header} of {size}");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sharing_tests {
+    use super::*;
+    use crate::theme::ROSE_PINE;
+    use std::fs;
+
+    /// Withdraws media after its chapter is removed from the starting page.
+    /// Given a rendered chapter with a local picture.
+    /// When the starting page drops the link to that chapter.
+    /// Then the server stops resolving the picture for requests.
+    /// Why it matters: a direct media address must follow the current sharing decision.
+    #[test]
+    fn withdraws_media_in_a_removed_chapter() {
+        // Given: two pages that have both been shown
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let entry = root.join("entry.md");
+        let chapter = root.join("chapter.md");
+        fs::write(&entry, "[Chapter](chapter.md)").unwrap();
+        fs::write(&chapter, "![Chart](chart.png)").unwrap();
+        fs::write(root.join("chart.png"), b"Chart").unwrap();
+        let served = Served::new(&entry, &ROSE_PINE).unwrap();
+        for file in [&entry, &chapter] {
+            page(&served, file, &fs::read_to_string(file).unwrap());
+        }
+        assert!(served.site.file("/chart.png").is_some());
+
+        // When: the author saves the starting page without the chapter
+        fs::write(&entry, "# Index").unwrap();
+
+        // Then: the picture has no address on the site
+        assert!(served.site.file("/chart.png").is_none());
+    }
+
+    /// Keeps the selected directory across renames and accepts ordinary editor saves.
+    /// Given a served directory that moves while a preview is running.
+    /// When the original directory name is reused and the selected page is saved.
+    /// Then the reader sees the save in the selected directory.
+    /// Why it matters: a pathname can later belong to a different project.
+    #[test]
+    fn keeps_the_selected_directory_after_a_rename() {
+        // Given: an open guide in a directory that moves
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("guide");
+        let moved = dir.path().join("published");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("index.md"), "First").unwrap();
+        let site = Site::of(&original.join("index.md")).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("index.md"), "Other guide").unwrap();
+
+        // When: an editor saves the selected page by rename
+        fs::write(moved.join("saved.md"), "Second").unwrap();
+        fs::rename(moved.join("saved.md"), moved.join("index.md")).unwrap();
+
+        // Then: the root request reads the saved page from the same directory
+        let (_, _, page) = site.file("/").unwrap();
+        assert_eq!(io::read_to_string(page).unwrap(), "Second");
+    }
+
+    /// Refuses an entry path replaced with a link to another local page.
+    /// Given two readable pages in the same guide.
+    /// When a symlink replaces the selected file or its parent directory.
+    /// Then the root request can no longer open the selected page.
+    /// Why it matters: checking only the final component misses directory replacements.
+    #[test]
+    fn refuses_links_in_the_selected_path() {
+        // Given: two chapters inside one repository
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".git", "chapters", "appendix"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let chapters = dir.path().join("chapters");
+        let selected = chapters.join("index.md");
+        let appendix = dir.path().join("appendix/index.md");
+        fs::write(&selected, "Chapter").unwrap();
+        fs::write(&appendix, "Appendix").unwrap();
+        let site = Site::of(&selected).unwrap();
+        assert!(site.file("/").is_some());
+
+        // When: a link replaces the selected file
+        fs::rename(&selected, chapters.join("saved.md")).unwrap();
+        std::os::unix::fs::symlink(&appendix, &selected).unwrap();
+        // Then: the root request refuses it
+        assert!(site.file("/").is_none());
+
+        // When: a directory link replaces its parent
+        fs::rename(&chapters, dir.path().join("saved-chapters")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("appendix"), &chapters).unwrap();
+        // Then: the root request refuses this path too
+        assert!(site.file("/").is_none());
+    }
+
+    /// Resolves a chapter link, its heading, and its embedded video.
+    /// Given a chapter and video whose filenames contain spaces.
+    /// When the reader follows the encoded link to a formatted heading.
+    /// Then the heading has a target and the video has a readable address.
+    /// Why it matters: documentation often uses filenames and headings with spaces.
+    #[test]
+    fn reads_a_linked_section_and_its_video() {
+        // Given: a guide with a chapter, two section headings and a video
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let entry = root.join("index.md");
+        let chapter = root.join("field notes.md");
+        fs::write(&entry, "[Notes](field%20notes.md#first-look)").unwrap();
+        fs::write(
+            &chapter,
+            "## First *look*\n\n## First look\n\n<video controls src='short%20clip.mp4'></video>",
+        )
+        .unwrap();
+        fs::write(root.join("short clip.mp4"), b"video").unwrap();
+        let served = Served::new(&entry, &ROSE_PINE).unwrap();
+        // When: the reader opens the guide and follows the link
+        let index = page(&served, &entry, &fs::read_to_string(&entry).unwrap());
+        assert!(index.contains("href=\"/field%20notes.md#first-look\""));
+        let (path, _, opened) = served.site.file("/field%20notes.md").unwrap();
+        let chapter = page(&served, &path, &io::read_to_string(opened).unwrap());
+        // Then: both headings have distinct targets and the video can be read
+        assert!(chapter.contains("<h2 id=\"first-look\">First <em>look</em>"));
+        assert!(chapter.contains("<h2 id=\"first-look-1\">"));
+        assert!(chapter.contains("src='/short%20clip.mp4'"), "{chapter}");
+        let (_, _, clip) = served.site.file("/short%20clip.mp4").unwrap();
+        assert_eq!(io::read_to_string(clip).unwrap(), "video");
     }
 }

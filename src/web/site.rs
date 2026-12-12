@@ -1,10 +1,16 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
+use pulldown_cmark::Event;
+use rustix::fs::{Mode, OFlags, openat};
+
+use super::{reference, web_events};
 use crate::pictures::find_on_site;
 use crate::tree::is_markdown;
 use crate::video::video_type;
@@ -33,78 +39,176 @@ pub(super) enum Kind {
 #[derive(Debug)]
 pub(super) struct Site {
     root: PathBuf,
-    /// A root can be as wide as a home folder that holds a dotfiles repository, so a file nobody
-    /// references stays private even under the root. Only `address` adds a file, after its checks.
-    referenced: Mutex<HashMap<PathBuf, Kind>>,
+    directory: File,
+    entry: PathBuf,
+    shown: Mutex<HashSet<PathBuf>>,
 }
 
 impl Site {
     pub(super) fn of(file: &Path) -> io::Result<Self> {
-        let file = file.canonicalize()?;
-        let folder = file.parent().unwrap_or(Path::new("/"));
+        let entry = file.canonicalize()?;
+        let folder = entry.parent().unwrap_or(Path::new("/"));
         let root = folder
             .ancestors()
-            .find(|candidate| candidate.join(".git").exists())
+            .find(|p| p.join(".git").exists())
             .unwrap_or(folder);
-        Ok(Self {
-            root: root.to_path_buf(),
-            referenced: Mutex::new(HashMap::from([(file.clone(), Kind::Page)])),
+        let mut directory = File::open("/")?;
+        for component in root.components() {
+            if let Component::Normal(name) = component {
+                directory = File::from(openat(
+                    &directory,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+            }
+        }
+        let site = Self {
+            root: root.to_owned(),
+            directory,
+            entry,
+            shown: Mutex::default(),
+        };
+        site.open(&site.entry)?;
+        Ok(site)
+    }
+
+    /// Each component is opened relative to a directory already held. A rename between
+    /// resolving a reference and reading it cannot redirect an open through a symlink.
+    pub(super) fn open(&self, path: &Path) -> io::Result<File> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let relative = path.strip_prefix(&self.root).map_err(|_| denied())?;
+        let mut directory = None;
+        let mut components = relative.components().peekable();
+        while let Some(Component::Normal(name)) = components.next() {
+            if name.as_bytes().starts_with(b".") {
+                return Err(denied());
+            }
+            let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            if components.peek().is_some() {
+                flags |= OFlags::DIRECTORY;
+            }
+            let opened = File::from(openat(
+                directory.as_ref().unwrap_or(&self.directory),
+                name,
+                flags,
+                Mode::empty(),
+            )?);
+            if components.peek().is_none() && opened.metadata()?.is_file() {
+                return Ok(opened);
+            }
+            directory = Some(opened);
+        }
+        Err(denied())
+    }
+
+    pub(super) fn mark_shown(&self, path: &Path) {
+        self.shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_owned());
+    }
+
+    /// Follows current links through pages a reader has opened. Cycles do not grant
+    /// access after their last link from the starting page is removed.
+    pub(super) fn find<T>(&self, mut visit: impl FnMut(&Path, Kind) -> Option<T>) -> Option<T> {
+        let shown = self
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut seen = HashSet::new();
+        let mut pending = vec![(self.entry.clone(), Kind::Page)];
+        while let Some((path, kind)) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(result) = visit(&path, kind) {
+                return Some(result);
+            }
+            if kind != Kind::Page || !shown.contains(&path) {
+                continue;
+            }
+            let Some(markdown) = self.open(&path).and_then(io::read_to_string).ok() else {
+                continue;
+            };
+            let base = path.parent()?;
+            for event in web_events(&markdown) {
+                if let Some(target) = reference(&event).and_then(|url| self.resolve(base, url))
+                    && (!matches!(event, Event::Html(_) | Event::InlineHtml(_))
+                        || video_type(&target.0).is_some())
+                {
+                    pending.push(target);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn file(&self, request_path: &str) -> Option<(PathBuf, Kind, File)> {
+        let path = request_path.split('?').next()?.strip_prefix('/')?;
+        let target = if path.is_empty() {
+            self.entry.clone()
+        } else {
+            let decoded = percent_decode(path)?;
+            self.root
+                .join(Path::new(OsStr::from_bytes(&decoded)))
+                .canonicalize()
+                .ok()?
+        };
+        if !target.starts_with(&self.root) {
+            return None;
+        }
+        self.find(|file, kind| {
+            if file != target {
+                return None;
+            }
+            self.open(file)
+                .ok()
+                .map(|opened| (target.clone(), kind, opened))
         })
     }
 
-    /// The file a request path names, and its kind, when a page has referenced it. The path
-    /// resolves every `..` and symlink first, so it matches the file a page referenced whatever
-    /// way it spells it.
-    pub(super) fn file(&self, request_path: &str) -> Option<(PathBuf, Kind)> {
-        let path = request_path.split('?').next()?.strip_prefix('/')?;
-        let decoded = percent_decode(path)?;
-        let file = self
-            .root
-            .join(Path::new(OsStr::from_bytes(&decoded)))
-            .canonicalize()
-            .ok()?;
-        let kind = *self.referenced().get(&file)?;
-        Some((file, kind))
-    }
-
-    /// The address under the root of the file that a picture or a link in a page in `base` names,
-    /// found by the lookup rules of the terminal view, from now on an address the server answers
-    /// for. `None` when the server would not answer for that file.
     pub(super) fn address(&self, base: &Path, url: &str) -> Option<String> {
-        let named = match url.strip_prefix('/') {
-            Some(rooted) => find_on_site(base, rooted)?,
-            None => base.join(url),
-        };
-        let file = named.canonicalize().ok()?;
-        let (kind, address) = self.served_as(&file)?;
-        self.referenced().insert(file, kind);
+        let (file, _) = self.resolve(base, url)?;
+        let mut address = String::from("/");
+        for &byte in file.strip_prefix(&self.root).ok()?.as_os_str().as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+                address.push(char::from(byte));
+            } else {
+                let _ = write!(address, "%{byte:02X}");
+            }
+        }
         Some(address)
     }
 
-    fn referenced(&self) -> MutexGuard<'_, HashMap<PathBuf, Kind>> {
-        self.referenced
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The kind and the address of a file the server may answer for: a page, a picture or a video
-    /// under the root that no hidden folder holds, so `.git/`, a `.env` and every other dotfile
-    /// stay private. `file` has every symlink resolved, so a link inside the root that leads out
-    /// of it fails here.
-    fn served_as(&self, file: &Path) -> Option<(Kind, String)> {
-        let relative = file.strip_prefix(&self.root).ok()?;
-        let hidden = relative
-            .components()
-            .any(|component| component.as_os_str().as_bytes().starts_with(b"."));
-        if hidden || !file.is_file() {
+    fn resolve(&self, base: &Path, url: &str) -> Option<(PathBuf, Kind)> {
+        let url = url.split(['#', '?']).next()?;
+        if url.is_empty() || url.starts_with("//") || crate::scheme_of(url).is_some() {
             return None;
         }
-        let kind = if is_markdown(file) {
+        let decoded = percent_decode(url)?;
+        let path = Path::new(OsStr::from_bytes(&decoded));
+        let named = if let Ok(rooted) = path.strip_prefix("/") {
+            find_on_site(base, rooted.to_str()?)?
+        } else {
+            base.join(path)
+        };
+        let file = named.canonicalize().ok()?;
+        let relative = file.strip_prefix(&self.root).ok()?;
+        if relative
+            .components()
+            .any(|c| c.as_os_str().as_bytes().starts_with(b"."))
+            || !file.is_file()
+        {
+            return None;
+        }
+        let kind = if is_markdown(&file) {
             Kind::Page
         } else {
-            Kind::Media(picture_type(file).or_else(|| video_type(file))?)
+            Kind::Media(picture_type(&file).or_else(|| video_type(&file))?)
         };
-        Some((kind, format!("/{}", relative.to_str()?)))
+        Some((file, kind))
     }
 }
 

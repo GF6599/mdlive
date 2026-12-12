@@ -114,10 +114,14 @@ impl Server {
 
 /// Opens the event stream and answers its head, with the stream positioned at its first event.
 fn open_events(port: u16) -> (String, BufReader<TcpStream>) {
+    page_events(port, "/events")
+}
+
+fn page_events(port: u16, route: &str) -> (String, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
         stream,
-        "GET /events HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: text/event-stream\r\n\r\n"
+        "GET {route} HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: text/event-stream\r\n\r\n"
     )
     .unwrap();
     let mut events = BufReader::new(stream);
@@ -185,7 +189,10 @@ fn serves_the_file_as_html_and_reads_it_again_for_each_request() {
         head.to_lowercase().contains("content-type: text/html"),
         "{head}"
     );
-    assert!(body.contains("<h1>Hello web</h1>"), "{body}");
+    assert!(
+        body.contains("<h1 id=\"hello-web\">Hello web</h1>"),
+        "{body}"
+    );
     assert!(body.contains("<em>text</em>"), "{body}");
     assert!(body.contains("<title>doc.md</title>"), "{body}");
 
@@ -193,7 +200,10 @@ fn serves_the_file_as_html_and_reads_it_again_for_each_request() {
     fs::write(&file, "# Saved again\n").unwrap();
     let (_, body) = server.get("/");
     // Then: the page shows the new content
-    assert!(body.contains("<h1>Saved again</h1>"), "{body}");
+    assert!(
+        body.contains("<h1 id=\"saved-again\">Saved again</h1>"),
+        "{body}"
+    );
 }
 
 /// Forbids every script from the Markdown and every request to another site in the page.
@@ -392,7 +402,10 @@ fn opens_a_linked_markdown_file_as_a_page() {
     let (head, body) = server.get("/docs/other.md");
     // Then: the other file shows as a page
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(body.contains("<h1>Other page</h1>"), "{body}");
+    assert!(
+        body.contains("<h1 id=\"other-page\">Other page</h1>"),
+        "{body}"
+    );
     assert!(body.contains("<title>other.md</title>"), "{body}");
 }
 
@@ -668,7 +681,7 @@ fn sends_an_event_on_each_save_while_pages_still_load() {
     let (head, body) = server.get("/");
     // Then: it gets the page
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(body.contains("<h1>First</h1>"), "{body}");
+    assert!(body.contains("<h1 id=\"first\">First</h1>"), "{body}");
 
     // When: the file is saved
     fs::write(&file, "# Second\n").unwrap();
@@ -708,7 +721,10 @@ fn loads_the_reload_script_from_the_server() {
         Some("text/javascript; charset=utf-8"),
         "{head}"
     );
-    assert!(script.contains("new EventSource(\"/events\")"), "{script}");
+    assert!(
+        script.contains("new EventSource(\"/events?\" + location.pathname)"),
+        "{script}"
+    );
 }
 
 /// Refuses event streams past a limit while pages still load, and frees a stream's place when its
@@ -991,4 +1007,62 @@ fn config_naming(dir: &Path, theme: &str) -> PathBuf {
     )
     .unwrap();
     config_home
+}
+
+/// Shares a picture while an open chapter still links to it.
+/// Given two chapters that show the same picture.
+/// When the author removes each reference in turn.
+/// Then the picture remains available until the last link disappears.
+/// Why it matters: a withdrawn illustration can contain unpublished work.
+#[test]
+fn withdraws_a_picture_after_its_last_reachable_reference() {
+    // Given: a reader who opened both chapters
+    let dir = tempfile::tempdir().unwrap();
+    let start = dir.path().join("start.md");
+    let chapter = dir.path().join("chapter.md");
+    fs::write(&start, "[Chapter](chapter.md)\n\n![Chart](chart.png)").unwrap();
+    fs::write(&chapter, "[Start](start.md)\n\n![Chart](chart.png)").unwrap();
+    fs::write(dir.path().join("chart.png"), b"Chart").unwrap();
+    let server = Server::start(&start);
+    server.get("/");
+    server.get("/chapter.md");
+    assert_eq!(server.get("/chart.png").1, "Chart");
+
+    // When: only the linked chapter still shows the picture
+    fs::write(&start, "[Chapter](chapter.md)").unwrap();
+    // Then: its address still works
+    assert_eq!(server.get("/chart.png").1, "Chart");
+
+    // When: the author withdraws the chapter from the starting page
+    fs::write(&start, "# Start").unwrap();
+    // Then: both direct requests see the saved change
+    for path in ["/chapter.md", "/chart.png"] {
+        assert!(server.get(path).0.starts_with("HTTP/1.1 404"), "{path}");
+    }
+}
+
+/// Reloads a linked chapter when an editor replaces its file.
+/// Given a reader on a chapter below the starting folder.
+/// When an editor saves that chapter by rename.
+/// Then the reader receives a reload and can fetch the replacement.
+/// Why it matters: the chapter can change without a save to the starting file.
+#[test]
+fn reloads_a_linked_chapter_on_save() {
+    // Given: a reader on a linked chapter
+    let repo = Repository::new();
+    let server = Server::start(&repo.page());
+    server.get("/");
+    let (head, mut events) = page_events(server.port, "/events?/docs/other.md");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    while next_event(&mut events, Duration::from_millis(600)).is_some() {}
+    // When: an editor replaces the chapter
+    let saved = repo.root.join("docs/chapter-save");
+    fs::write(&saved, "Chapter revision").unwrap();
+    fs::rename(saved, repo.root.join("docs/other.md")).unwrap();
+    // Then: the reader gets the event and the saved text
+    assert_eq!(
+        next_event(&mut events, Duration::from_secs(5)).as_deref(),
+        Some("reload")
+    );
+    assert!(server.get("/docs/other.md").1.contains("Chapter revision"));
 }
