@@ -80,7 +80,9 @@ blockquote {
   font-style: italic;
 }
 
-table { display: block; overflow-x: auto; border-collapse: collapse; margin: 1.4rem 0; font-size: 0.92rem; }
+/* The wrapper scrolls, because a table with another display loses its table role in some screen readers. */
+.table-scroll { overflow-x: auto; margin: 1.4rem 0; }
+table { border-collapse: collapse; font-size: 0.92rem; }
 th, td { padding: 0.5rem 0.8rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--highlight-med); }
 th {
   font-family: var(--mono);

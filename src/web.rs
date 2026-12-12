@@ -623,7 +623,12 @@ fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str)
             }
             Event::Start(Tag::Table(alignments)) => {
                 table = blocks::Table::new(&alignments);
+                out.push(Event::Html("<div class=\"table-scroll\">".into()));
                 out.push(Event::Start(Tag::Table(alignments)));
+            }
+            Event::End(TagEnd::Table) => {
+                out.push(Event::End(TagEnd::Table));
+                out.push(Event::Html("</div>".into()));
             }
             Event::Start(Tag::TableHead) => {
                 table.start_head();
