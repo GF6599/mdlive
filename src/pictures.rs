@@ -115,6 +115,12 @@ impl Pictures {
     /// size.
     pub fn set_picker(&mut self, picker: Picker) {
         self.picker = picker;
+        self.refresh_pixels();
+    }
+
+    pub(crate) fn refresh_pixels(&mut self) {
+        self.decoded = None;
+        self.screen_cleared();
         self.loaded.clear();
         self.pixels.clear();
         self.view = None;

@@ -408,3 +408,26 @@ fn stops_looking_for_a_site_root_picture_at_the_repository() {
     // Then: the picture is not found
     assert_eq!(row(&buffer, 0), " ▣ a (not found: /red.png)");
 }
+
+/// Reloads the pixels of a chart replaced at its original dimensions.
+/// Given an open report with a red chart.
+/// When its author replaces the chart and saves the report.
+/// Then the page displays the blue replacement.
+/// Why it matters: a stale chart can contradict the surrounding report.
+#[test]
+fn reloads_a_chart_replaced_at_the_same_size() {
+    // Given: a report with a red chart
+    let dir = tempfile::tempdir().unwrap();
+    let chart = dir.path().join("chart.png");
+    picture(&chart, 80, 40, 40, RED, RED);
+    let markdown = "![Chart](chart.png)";
+    let mut report = viewer(dir.path(), markdown);
+    assert!(!painted(&draw(&mut report, 40, 10), 0, RED).is_empty());
+
+    // When: the author replaces the chart and saves the report
+    picture(&chart, 80, 40, 40, BLUE, BLUE);
+    report.reload(markdown);
+
+    // Then: the chart shows its replacement pixels
+    assert!(!painted(&draw(&mut report, 40, 10), 0, BLUE).is_empty());
+}
