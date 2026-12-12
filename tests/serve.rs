@@ -1066,3 +1066,38 @@ fn reloads_a_linked_chapter_on_save() {
     );
     assert!(server.get("/docs/other.md").1.contains("Chapter revision"));
 }
+
+/// Serves a linked page, and a reload on each save, from the served folder after it is renamed.
+///
+/// Why it matters: a folder renamed during a preview must not leave the reader on a dead site.
+#[test]
+fn follows_the_served_folder_after_a_rename() {
+    // Given: a reader on a page that links to a chapter, in a folder that then moves
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("guide");
+    let moved = dir.path().join("published");
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("index.md"), "[Chapter](chapter.md)").unwrap();
+    fs::write(original.join("chapter.md"), "# Chapter\n").unwrap();
+    let server = Server::start(&original.join("index.md"));
+    server.get("/");
+    fs::rename(&original, &moved).unwrap();
+
+    // When: the reader follows the link
+    let (head, body) = server.get("/chapter.md");
+    // Then: the chapter comes from the renamed folder
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("<h1 id=\"chapter\">Chapter</h1>"), "{body}");
+
+    // When: the reader listens for saves and the author saves the chapter
+    let (head, mut events) = page_events(server.port, "/events?/chapter.md");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    while next_event(&mut events, Duration::from_millis(600)).is_some() {}
+    fs::write(moved.join("chapter.md"), "# Revised\n").unwrap();
+    // Then: the reader gets the event and the saved text
+    assert_eq!(
+        next_event(&mut events, Duration::from_secs(5)).as_deref(),
+        Some("reload")
+    );
+    assert!(server.get("/chapter.md").1.contains("Revised"));
+}
