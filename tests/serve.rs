@@ -1101,3 +1101,77 @@ fn follows_the_served_folder_after_a_rename() {
     );
     assert!(server.get("/chapter.md").1.contains("Revised"));
 }
+
+/// Serves a picture linked through a symlink under its own address, and refuses one that a symlink
+/// leads out of the folder or that a hidden name keeps private.
+///
+/// Why it matters: a link through a symlink must grant the file the link leads to, and never a
+/// file outside the folder or a hidden one.
+#[test]
+fn follows_symlinks_inside_the_served_folder_only() {
+    // Given: a page that links a picture by a symlinked name, by a symlinked folder, by a folder
+    // symlinked outside, and by a hidden name
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("guide");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(root.join("img")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        root.join("index.md"),
+        "![alias](alias.png)\n\n![through](linked/b.png)\n\n![away](away/c.png)\n\n\
+         ![hidden](img/.d.png)\n",
+    )
+    .unwrap();
+    fs::write(root.join("img/a.png"), b"A").unwrap();
+    fs::write(root.join("img/b.png"), b"B").unwrap();
+    fs::write(root.join("img/.d.png"), b"secret-hidden").unwrap();
+    fs::write(outside.join("c.png"), b"secret-outside").unwrap();
+    std::os::unix::fs::symlink("img/a.png", root.join("alias.png")).unwrap();
+    std::os::unix::fs::symlink("img", root.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("away")).unwrap();
+    let server = Server::start(&root.join("index.md"));
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+    // Then: each picture inside the folder has the address of the file it leads to
+    assert!(body.contains("src=\"/img/a.png\""), "{body}");
+    assert!(body.contains("src=\"/img/b.png\""), "{body}");
+    // And: the picture outside and the hidden one have no address
+    assert!(!body.contains("src=\"/away/c.png\""), "{body}");
+    assert!(!body.contains("src=\"/img/.d.png\""), "{body}");
+
+    // When: the browser asks for each picture
+    // Then: it gets the two inside the folder and nothing of the others
+    assert_eq!(server.get("/img/a.png").1, "A");
+    assert_eq!(server.get("/img/b.png").1, "B");
+    for path in ["/away/c.png", "/img/.d.png"] {
+        let (head, body) = server.get(path);
+        assert!(head.starts_with("HTTP/1.1 404"), "{path}: {head}");
+        assert!(!body.contains("secret"), "{path}: {body}");
+    }
+}
+
+/// Serves a picture whose link spells its name in another case, on a file system that ignores
+/// case, under the address of the name on the disk.
+///
+/// Why it matters: a link that opens in the terminal view on a Mac must not break in the browser.
+#[test]
+fn serves_a_picture_linked_in_another_case() {
+    // Given: a page that links a picture in capitals
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("guide");
+    fs::create_dir_all(root.join("img")).unwrap();
+    fs::write(root.join("index.md"), "![chart](IMG/CHART.PNG)\n").unwrap();
+    fs::write(root.join("img/chart.png"), b"Chart").unwrap();
+    // A file system that keeps case apart has no file of that name to link.
+    if fs::metadata(root.join("IMG/CHART.PNG")).is_err() {
+        return;
+    }
+    let server = Server::start(&root.join("index.md"));
+
+    // When: the browser asks for the page and then the picture
+    let (_, body) = server.get("/");
+    // Then: the picture has the address of the name on the disk, and that address serves it
+    assert!(body.contains("src=\"/img/chart.png\""), "{body}");
+    assert_eq!(server.get("/img/chart.png").1, "Chart");
+}
