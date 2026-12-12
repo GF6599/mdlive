@@ -1,7 +1,7 @@
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -133,6 +133,7 @@ impl Site {
         let root = self.root()?;
         let mut seen = HashSet::new();
         let mut pending = vec![(root.join(&self.entry), Kind::Page)];
+        let mut folders = Folders::default();
         while let Some((path, kind)) = pending.pop() {
             if !seen.insert(path.clone()) {
                 continue;
@@ -152,8 +153,8 @@ impl Site {
             };
             let base = path.parent()?;
             for event in web_events(&markdown) {
-                if let Some(target) =
-                    reference(&event).and_then(|url| self.resolve(&root, base, url))
+                if let Some(target) = reference(&event)
+                    .and_then(|url| self.resolve(&root, base, url, Some(&mut folders)))
                     && (!matches!(event, Event::Html(_) | Event::InlineHtml(_))
                         || video_type(&target.0).is_some())
                 {
@@ -190,7 +191,7 @@ impl Site {
 
     pub(super) fn address(&self, base: &Path, url: &str) -> Option<String> {
         let root = self.root()?;
-        let (file, _) = self.resolve(&root, base, url)?;
+        let (file, _) = self.resolve(&root, base, url, None)?;
         let mut address = String::from("/");
         for &byte in file.strip_prefix(&root).ok()?.as_os_str().as_bytes() {
             if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
@@ -202,7 +203,13 @@ impl Site {
         Some(address)
     }
 
-    fn resolve(&self, root: &Path, base: &Path, url: &str) -> Option<(PathBuf, Kind)> {
+    fn resolve(
+        &self,
+        root: &Path,
+        base: &Path,
+        url: &str,
+        folders: Option<&mut Folders>,
+    ) -> Option<(PathBuf, Kind)> {
         let url = url.split(['#', '?']).next()?;
         if url.is_empty() || url.starts_with("//") || crate::scheme_of(url).is_some() {
             return None;
@@ -214,12 +221,18 @@ impl Site {
         } else {
             base.join(path)
         };
-        let file = named.canonicalize().ok()?;
+        let plain = !decoded.ends_with(b"/")
+            && path.components().all(|c| matches!(c, Component::Normal(_)));
+        let listed = folders.filter(|_| plain).and_then(|f| f.file(root, &named));
+        let (file, regular) = match listed {
+            Some(file) => (file, true),
+            None => (named.canonicalize().ok()?, false),
+        };
         let relative = file.strip_prefix(root).ok()?;
         if relative
             .components()
             .any(|c| c.as_os_str().as_bytes().starts_with(b"."))
-            || !file.is_file()
+            || !(regular || file.is_file())
         {
             return None;
         }
@@ -241,6 +254,36 @@ fn held_path(directory: &File) -> io::Result<PathBuf> {
 fn held_path(directory: &File) -> io::Result<PathBuf> {
     let path = rustix::fs::getpath(directory)?;
     Ok(PathBuf::from(OsStr::from_bytes(path.as_bytes())))
+}
+
+/// The folders one walk has listed, each with its canonical path and the regular files in it. A
+/// walk lists each folder once, and the next walk lists it again. A link that names no listed
+/// file by its exact name, such as a symlink or a name in another case, is canonicalized in full.
+#[derive(Debug, Default)]
+struct Folders(HashMap<PathBuf, Option<(PathBuf, HashSet<OsString>)>>);
+
+impl Folders {
+    fn file(&mut self, root: &Path, named: &Path) -> Option<PathBuf> {
+        let folder = named.parent()?;
+        let (canonical, files) = self
+            .0
+            .entry(folder.to_owned())
+            .or_insert_with(|| list(root, folder))
+            .as_ref()?;
+        let name = named.file_name()?;
+        files.contains(name).then(|| canonical.join(name))
+    }
+}
+
+fn list(root: &Path, folder: &Path) -> Option<(PathBuf, HashSet<OsString>)> {
+    let canonical = folder.canonicalize().ok().filter(|c| c.starts_with(root))?;
+    let files = fs::read_dir(&canonical)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.file_name())
+        .collect();
+    Some((canonical, files))
 }
 
 fn picture_type(path: &Path) -> Option<&'static str> {
