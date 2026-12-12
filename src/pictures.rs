@@ -58,6 +58,9 @@ struct Held {
 /// out again on each fold, resize and panel, and each answer costs a run of ffmpeg.
 type VideoSizes = HashMap<(PathBuf, SystemTime), Result<(u32, u32), String>>;
 
+/// The modified time and the size of a picture file.
+type Stamp = (SystemTime, u64);
+
 /// Where the pictures of a page come from, and how the terminal draws them.
 pub struct Pictures {
     base: PathBuf,
@@ -78,6 +81,9 @@ pub struct Pictures {
     commands: String,
     ffmpeg: Option<PathBuf>,
     video_sizes: RefCell<VideoSizes>,
+    /// The stamp of each picture file at its first read, taken before the read, so that a file
+    /// written during or after any read of it no longer matches.
+    stamps: HashMap<PathBuf, Stamp>,
 }
 
 impl fmt::Debug for Pictures {
@@ -105,25 +111,54 @@ impl Pictures {
             commands: String::new(),
             ffmpeg: video::find_ffmpeg(),
             video_sizes: RefCell::new(HashMap::new()),
+            stamps: HashMap::new(),
         };
         pictures.set_base(base);
         pictures.set_picker(picker);
         pictures
     }
 
-    /// Draws with `picker` from now on. The loaded pictures go, because their key holds no cell
-    /// size.
+    /// Draws with `picker` from now on. The pictures sized and drawn for the old cells go, because
+    /// their key holds no cell size. The pixels of the view and the picture the terminal holds stay
+    /// at the size of their file.
     pub fn set_picker(&mut self, picker: Picker) {
         self.picker = picker;
-        self.refresh_pixels();
-    }
-
-    pub(crate) fn refresh_pixels(&mut self) {
-        self.decoded = None;
-        self.screen_cleared();
         self.loaded.clear();
         self.pixels.clear();
         self.view = None;
+    }
+
+    /// Lets go of all that was read from a picture file written since, or from one whose stamp
+    /// cannot be read now.
+    pub(crate) fn forget_changed_files(&mut self) {
+        self.stamps
+            .retain(|path, stamp| stamp_of(path).as_ref() == Some(stamp));
+        let stamps = &self.stamps;
+        let unchanged = |source: &Source| match source {
+            Source::Svg(_) => true,
+            Source::File(path) => stamps.contains_key(path),
+        };
+        self.loaded.retain(|placed, _| unchanged(&placed.source));
+        self.pixels.retain(|placed, _| unchanged(&placed.source));
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|(source, ..)| !unchanged(source))
+        {
+            self.view = None;
+        }
+        if self
+            .decoded
+            .as_ref()
+            .is_some_and(|(path, _)| !stamps.contains_key(path))
+        {
+            self.decoded = None;
+        }
+        if let Some(held) = &mut self.held
+            && !stamps.contains_key(&held.path)
+        {
+            held.frame = None;
+        }
     }
 
     pub fn set_ffmpeg(&mut self, ffmpeg: Option<PathBuf>) {
@@ -225,10 +260,11 @@ impl Pictures {
         let picker = &self.picker;
         let ffmpeg = self.ffmpeg.as_deref();
         let pixels = &mut self.pixels;
+        let stamps = &mut self.stamps;
         let loaded = self
             .loaded
             .entry(placed.clone())
-            .or_insert_with(|| load(picker, ffmpeg, pixels, placed, palette));
+            .or_insert_with(|| load(picker, ffmpeg, pixels, stamps, placed, palette));
         match loaded {
             Ok(protocol) => frame.render_widget(SlicedImage::new(protocol, position), area),
             Err(reason) => {
@@ -334,6 +370,9 @@ impl Pictures {
 
     /// Starts to play the picture at `source` in the view, when it is an animated GIF or a video.
     pub fn open_view(&mut self, source: &Source) -> Result<(), String> {
+        if let Source::File(path) = source {
+            note_read(&mut self.stamps, path);
+        }
         self.animation = match source {
             Source::File(path) if video::is_video(path) => Some(Animation::video(
                 self.ffmpeg.as_deref(),
@@ -419,6 +458,7 @@ impl Pictures {
         let pixels = match &self.animation {
             Some(animation) => Ok(animation.frame().1),
             None => {
+                note_read(&mut self.stamps, path);
                 decoded = decode(path, self.ffmpeg.as_deref());
                 decoded.as_ref().map_err(String::clone)
             }
@@ -446,6 +486,7 @@ impl Pictures {
         let image = match source {
             Source::Svg(svg) => draw_svg_window(svg.as_bytes(), None, window)?,
             Source::File(path) if is_svg(path) => {
+                note_read(&mut self.stamps, path);
                 let data = std::fs::read(path).map_err(|error| format!("cannot read: {error}"))?;
                 draw_svg_window(&data, path.parent(), window)?
             }
@@ -458,6 +499,7 @@ impl Pictures {
                     .as_ref()
                     .is_none_or(|(decoded, _)| decoded != path)
                 {
+                    note_read(&mut self.stamps, path);
                     self.decoded = Some((path.clone(), decode(path, self.ffmpeg.as_deref())?));
                 }
                 let Some((_, image)) = &self.decoded else {
@@ -547,12 +589,16 @@ fn load(
     picker: &Picker,
     ffmpeg: Option<&Path>,
     pixels: &mut HashMap<Placed, DynamicImage>,
+    stamps: &mut HashMap<PathBuf, Stamp>,
     placed: &Placed,
     palette: &Palette,
 ) -> Result<SlicedProtocol, String> {
     let image = match pixels.get(placed) {
         Some(image) => image.clone(),
         None => {
+            if let Source::File(path) = &placed.source {
+                note_read(stamps, path);
+            }
             let image = page_pixels(picker, ffmpeg, placed)?;
             pixels.insert(placed.clone(), image.clone());
             image
@@ -618,6 +664,19 @@ fn page_pixels(
     } else {
         image
     })
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn note_read(stamps: &mut HashMap<PathBuf, Stamp>, path: &Path) {
+    if !stamps.contains_key(path)
+        && let Some(stamp) = stamp_of(path)
+    {
+        stamps.insert(path.to_path_buf(), stamp);
+    }
 }
 
 /// The size of a picture in its own pixels, from the header of a file or the size an SVG names.
