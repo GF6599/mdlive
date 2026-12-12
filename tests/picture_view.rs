@@ -24,6 +24,7 @@ const BLUE: Rgb<u8> = Rgb([0, 0, 255]);
 const WIDTH: u16 = 40;
 const HEIGHT: u16 = 12;
 const HINT_BAR: u16 = HEIGHT - 2;
+const PAGE: &str = "intro\n\n![chart](chart.png)\n\nafter\n";
 
 /// A 40 by 20 pixel chart, red with a blue 20 by 10 block in the middle. On the 40 by 10 page of
 /// 10 by 20 pixel cells it fits at a scale of 10, so it fills the page exactly.
@@ -45,7 +46,7 @@ fn chart(dir: &Path) {
 fn viewer(dir: &Path) -> Viewer {
     let mut picker = Picker::from_fontsize((10, 20).into());
     picker.set_protocol_type(ProtocolType::Halfblocks);
-    Viewer::new("doc.md", "intro\n\n![chart](chart.png)\n\nafter\n").with_images(dir, picker)
+    Viewer::new("doc.md", PAGE).with_images(dir, picker)
 }
 
 fn draw(viewer: &mut Viewer) -> Buffer {
@@ -297,7 +298,7 @@ fn sends_the_page_pictures_again_without_reading_their_files() {
 fn kitty_viewer(dir: &Path) -> Viewer {
     let mut picker = Picker::from_fontsize((10, 20).into());
     picker.set_protocol_type(ProtocolType::Kitty);
-    Viewer::new("doc.md", "intro\n\n![chart](chart.png)\n\nafter\n").with_images(dir, picker)
+    Viewer::new("doc.md", PAGE).with_images(dir, picker)
 }
 
 /// Whether the frame carries a Kitty escape that sends picture data, as opposed to one that only
@@ -405,6 +406,67 @@ fn sends_the_held_picture_again_after_the_screen_is_cleared() {
 
     // Then: the frame sends the chart again
     assert!(sends_picture_data(&output.take()));
+}
+
+/// A save of the page sends no picture data for a picture whose file did not change, on the page
+/// or in the view.
+///
+/// Why it matters: each save decoded and sent every picture of the page again, so a page of large
+/// photos stalled the viewer each time its author saved the text.
+#[test]
+fn sends_no_picture_data_for_an_unchanged_picture_after_a_save() {
+    // Given: the chart drawn on the page in a Kitty terminal
+    let dir = tempfile::tempdir().unwrap();
+    chart(dir.path());
+    let mut viewer = kitty_viewer(dir.path());
+    let (mut terminal, output) = common::terminal(WIDTH, HEIGHT + HEADER_ROWS);
+    let mut links = Vec::new();
+    draw_frame(&mut terminal, &mut viewer, &mut links).unwrap();
+    assert!(sends_picture_data(&output.take()));
+
+    // When: the author saves the page and leaves the chart as it is
+    viewer.reload(PAGE);
+    draw_frame(&mut terminal, &mut viewer, &mut links).unwrap();
+    // Then: the page sends no picture data
+    let saved = output.take();
+    assert!(!sends_picture_data(&saved), "{saved:?}");
+
+    // When: the reader opens the chart in the view, and the author saves the page again
+    press(&mut viewer, "]p");
+    enter(&mut viewer);
+    draw_frame(&mut terminal, &mut viewer, &mut links).unwrap();
+    assert!(sends_picture_data(&output.take()));
+    viewer.reload(PAGE);
+    draw_frame(&mut terminal, &mut viewer, &mut links).unwrap();
+    // Then: the view sends no picture data
+    let saved = output.take();
+    assert!(!sends_picture_data(&saved), "{saved:?}");
+}
+
+/// A picture open in the view and replaced at the same size shows its replacement after a save of
+/// the page.
+///
+/// Why it matters: the view keeps the pixels of its picture between frames, so a replaced chart
+/// could stay on screen as the old chart while the page around it is new.
+#[test]
+fn shows_a_picture_replaced_at_the_same_size_in_the_view_after_a_save() {
+    // Given: the chart open in the view, red at its corners
+    let dir = tempfile::tempdir().unwrap();
+    chart(dir.path());
+    let mut viewer = viewer(dir.path());
+    draw(&mut viewer);
+    press(&mut viewer, "]p");
+    enter(&mut viewer);
+    assert!(is(&draw(&mut viewer), 2, 1, RED));
+
+    // When: the author replaces the chart with a blue one of the same size and saves the page
+    RgbImage::from_pixel(40, 20, BLUE)
+        .save(dir.path().join("chart.png"))
+        .unwrap();
+    viewer.reload(PAGE);
+
+    // Then: the view shows the blue chart
+    assert!(is(&draw(&mut viewer), 2, 1, BLUE));
 }
 
 /// A view with no room on the screen places nothing.
