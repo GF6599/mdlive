@@ -49,6 +49,7 @@ archives:
       - README.md
 
 release:
+  draft: true
   github:
     owner: GF6599
     name: mdlive
@@ -59,10 +60,10 @@ checksum:
 
 homebrew_casks:
   - name: mdlive
+    skip_upload: true
     repository:
       owner: GF6599
       name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Casks
     homepage: https://github.com/GF6599/mdlive
     description: A terminal preview of a Markdown file that follows each save
