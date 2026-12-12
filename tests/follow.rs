@@ -175,6 +175,45 @@ fn steps_through_the_links_and_follows_the_marked_one() {
     assert_eq!(press(&mut viewer, KeyCode::Esc), Flow::Quit);
 }
 
+/// A heading link reaches a heading with maths, inline HTML or a footnote reference, and the second
+/// of two headings with one title, by the anchor the web view gives it.
+///
+/// Why it matters: a `#link` written for one view must reach the same heading in the other.
+#[test]
+fn follows_a_heading_link_by_the_anchor_the_web_view_gives() {
+    // Given: a page with a link to each such heading
+    let filler: String = (1..=12).map(|n| format!("filler {n}\n\n")).collect();
+    let text = format!(
+        "# Page\n\n[maths](#energy-e--mc²) [keys](#press-ctrl-now) [note](#note¹-here) \
+         [again](#intro-1)\n\n## Intro\n\nfirst intro\n\n{filler}## Energy $E = mc^2$\n\n\
+         {filler}## Press <kbd>Ctrl</kbd> now\n\n{filler}## Note[^n] here\n\n{filler}\
+         ## Intro\n\nsecond intro\n\n{filler}[^n]: A note.\n"
+    );
+    let mut viewer = Viewer::new("page.md", &text);
+    draw(&mut viewer);
+
+    for (marks, heading, below) in [
+        ("]l", " Energy", None),
+        ("]l]l", " Press", None),
+        ("]l]l]l", " Note", None),
+        ("]l]l]l]l", " Intro", Some("second intro")),
+    ] {
+        // When: the reader marks the link from the top and follows it
+        type_keys(&mut viewer, &format!("gg{marks}"));
+        press(&mut viewer, KeyCode::Enter);
+        // Then: its heading is at the top, with no error
+        let buffer = draw(&mut viewer);
+        assert!(row(&buffer, 0).starts_with(heading), "{marks}: {buffer:?}");
+        assert!(!row(&buffer, HEIGHT - 1).contains("no heading"), "{marks}");
+        if let Some(below) = below {
+            assert!(
+                (1..4).any(|y| row(&buffer, y).contains(below)),
+                "{buffer:?}"
+            );
+        }
+    }
+}
+
 /// A screen column of `text` on row `y`, where a click lands on it.
 fn column_of(buffer: &Buffer, y: u16, text: &str) -> u16 {
     let line = row(buffer, y);

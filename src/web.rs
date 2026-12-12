@@ -2,7 +2,6 @@ mod blocks;
 mod site;
 mod style;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -525,44 +524,8 @@ fn page_events<'a>(served: &Served, file: &Path, base: &Path, markdown: &'a str)
     let mut table = blocks::Table::default();
     let mut out = Vec::new();
     let mut parser = web_events(markdown);
-    let mut heading_start = None;
-    let mut anchors: HashMap<String, usize> = HashMap::new();
     while let Some(event) = parser.next() {
         match event {
-            Event::Start(Tag::Heading { .. }) => {
-                heading_start = Some(out.len());
-                out.push(event);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(start) = heading_start.take() {
-                    let mut text = String::new();
-                    for inner in &out[start + 1..] {
-                        match inner {
-                            Event::Text(value) | Event::Code(value) => text.push_str(value),
-                            Event::SoftBreak | Event::HardBreak => text.push(' '),
-                            _ => {}
-                        }
-                    }
-                    let base = crate::heading_anchor(&text);
-                    let mut anchor = base.clone();
-                    if anchors.contains_key(&base) {
-                        let mut suffix = anchors[&base];
-                        loop {
-                            suffix += 1;
-                            anchor = format!("{base}-{suffix}");
-                            if !anchors.contains_key(&anchor) {
-                                break;
-                            }
-                        }
-                        anchors.insert(base, suffix);
-                    }
-                    anchors.insert(anchor.clone(), 0);
-                    if let Event::Start(Tag::Heading { id, .. }) = &mut out[start] {
-                        *id = Some(anchor.into());
-                    }
-                }
-                out.push(event);
-            }
             Event::Html(ref raw) | Event::InlineHtml(ref raw) => {
                 if let Some(range) = video_source_range(raw)
                     && let Some(address) = site.address(base, &raw[range.clone()])
