@@ -954,6 +954,36 @@ fn aligns_table_columns_by_class() {
     assert!(!body.contains("style="), "{body}");
 }
 
+/// Puts each table inside its own scroll wrapper, so the table keeps its table display.
+///
+/// Why it matters: a wide table scrolls sideways on a phone, and a screen reader still reads it
+/// as a table.
+#[test]
+fn puts_each_table_inside_a_scroll_wrapper() {
+    // Given: a server for a file with two tables
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(
+        &file,
+        "| Site | kWh |\n|--|--|\n| Shed | 9.2 |\n\nBetween.\n\n| Day |\n|--|\n| Monday |\n",
+    )
+    .unwrap();
+    let server = Server::start(&file);
+
+    // When: the browser asks for the page
+    let (_, body) = server.get("/");
+
+    // Then: each table opens just inside a wrapper and the wrapper closes just after the table
+    let wrapper = "<div class=\"table-scroll\">";
+    assert_eq!(body.matches("<table>").count(), 2, "{body}");
+    assert_eq!(body.matches(wrapper).count(), 2, "{body}");
+    for inside in body.split(wrapper).skip(1) {
+        assert!(inside.trim_start().starts_with("<table>"), "{body}");
+        let (_, after) = inside.split_once("</table>").unwrap();
+        assert!(after.trim_start().starts_with("</div>"), "{body}");
+    }
+}
+
 /// Draws a Mermaid block as an SVG picture from the server, and shows a block that does not
 /// parse as its source.
 ///
