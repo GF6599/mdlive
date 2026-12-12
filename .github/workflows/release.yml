@@ -16,7 +16,7 @@ jobs:
   check:
     uses: ./.github/workflows/ci.yml
 
-  release:
+  archives:
     needs: check
     # The darwin targets link CoreFoundation, which only the macOS SDK
     # provides, so the job runs on macOS and zig cross-links the linux
@@ -26,7 +26,7 @@ jobs:
       contents: write
     steps:
       # A tag moves, so a compromised maintainer account can repoint one and run
-      # new code in a job holding contents: write and a Homebrew tap token.
+      # new code in a job holding release access.
       # Dependabot raises the trailing version comments as pull requests.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +58,82 @@ jobs:
           args: ${{ github.event_name == 'workflow_dispatch' && 'release --snapshot --clean --skip=publish' || 'release --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # --skip=publish never reads the tap credential, so a dispatch run
-          # never needs it and never receives it.
-          HOMEBREW_TAP_TOKEN: ${{ github.event_name == 'push' && secrets.HOMEBREW_TAP_TOKEN || '' }}
+
+      - name: Collect the rendered cask
+        working-directory: target/goreleaser
+        run: |
+          cask=$(find . -type f -name mdlive.rb)
+          install -m 0644 "$cask" release-cask.rb
+        shell: bash
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mdlive-release
+          if-no-files-found: error
+          path: |
+            target/goreleaser/*.tar.gz
+            target/goreleaser/checksums.txt
+            target/goreleaser/release-cask.rb
+
+  linux-startup:
+    needs: archives
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mdlive-release
+      - name: Start the archived Linux binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sha256sum --check checksums.txt
+          archives=(*_linux_"${ARCH}".tar.gz)
+          test "${#archives[@]}" -eq 1
+          tar -xzf "${archives[0]}" mdlive
+          result=0
+          ./mdlive /nonexistent > startup.log 2>&1 || result=$?
+          test "$result" -eq 1
+          grep -F 'mdlive: /nonexistent:' startup.log
+
+  publish:
+    if: github.event_name == 'push'
+    needs: linux-startup
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mdlive-release
+      - name: Publish the checked draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tar.gz' --pattern checksums.txt --dir draft
+          cmp checksums.txt draft/checksums.txt
+          (cd draft && sha256sum --check ../checksums.txt)
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [[ "$draft" == true ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+      - name: Publish the rendered cask
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          tap=repos/GF6599/homebrew-tap
+          cask=Casks/mdlive.rb
+          sha=$(gh api "$tap/git/trees/HEAD?recursive=1" | jq -r --arg path "$cask" '.tree[] | select(.path == $path) | .sha')
+          if [[ "$sha" == "$(git hash-object release-cask.rb)" ]]; then exit 0; fi
+          previous=()
+          if [[ -n "$sha" ]]; then previous=(-f "sha=$sha"); fi
+          gh api --method PUT "$tap/contents/$cask" "${previous[@]}" -f message="Update mdlive to $TAG" \
+            -f content="$(base64 -w0 release-cask.rb)" --silent
