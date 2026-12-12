@@ -1463,7 +1463,7 @@ impl Viewer {
             .document
             .headings()
             .iter()
-            .find(|heading| heading_anchor(&heading.text) == anchor)
+            .find(|heading| heading.anchor == anchor)
             .map(|heading| heading.line);
         match line {
             Some(line) => {
@@ -1650,19 +1650,6 @@ impl fmt::Debug for Handoff {
             "no Handoff"
         })
     }
-}
-
-/// The anchor GitHub gives a heading: lower case, spaces as hyphens, and punctuation left out.
-fn heading_anchor(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .filter_map(|letter| match letter {
-            ' ' | '-' => Some('-'),
-            '_' => Some('_'),
-            letter if letter.is_alphanumeric() => Some(letter),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The scheme of `url`, when it has one before any path separator, such as `https` or `file`.

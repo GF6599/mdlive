@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use pulldown_cmark::{
@@ -90,6 +91,7 @@ pub struct Heading {
     pub line: usize,
     pub level: u8,
     pub text: String,
+    pub anchor: String,
 }
 
 /// A place in a document that survives an edit: a heading and the lines below it, with the source
@@ -259,6 +261,7 @@ enum Block {
     Heading {
         spans: Vec<Run>,
         level: u8,
+        anchor: String,
     },
     Code {
         text: String,
@@ -477,12 +480,13 @@ impl<'a> Builder<'a> {
                 },
                 range.start,
             ),
-            Tag::Heading { level, .. } => {
+            Tag::Heading { level, id, .. } => {
                 let level = heading_level(level);
                 self.open(
                     Block::Heading {
                         spans: Vec::new(),
                         level,
+                        anchor: id.map(|id| id.to_string()).unwrap_or_default(),
                     },
                     range.start,
                 );
@@ -677,7 +681,7 @@ impl<'a> Builder<'a> {
             Some((Block::Text { spans, base }, _)) => {
                 spans.push((Span::styled(text.to_string(), base.patch(style)), link));
             }
-            Some((Block::Heading { spans, level }, _)) => {
+            Some((Block::Heading { spans, level, .. }, _)) => {
                 spans.push((
                     Span::styled(text.to_string(), self.palette.heading(*level).patch(style)),
                     link,
@@ -726,7 +730,11 @@ impl<'a> Builder<'a> {
                 self.push_picture(&url, &url, base, width, line);
             }
             Block::Text { spans, .. } => self.push_wrapped(&spans, width, line),
-            Block::Heading { spans, level } => {
+            Block::Heading {
+                spans,
+                level,
+                anchor,
+            } => {
                 self.document.headings.push(Heading {
                     line: self.document.len(),
                     level,
@@ -734,6 +742,7 @@ impl<'a> Builder<'a> {
                         .iter()
                         .map(|(span, _)| span.content.as_ref())
                         .collect(),
+                    anchor,
                 });
                 self.push_wrapped(&spans, width, line);
                 if let Some((glyph, style)) = self.palette.heading_rule(level) {
@@ -1086,7 +1095,7 @@ fn superscript(number: usize) -> String {
 /// The events of a Markdown file, with each formula that is no formula read as text. Shared by the
 /// terminal page and the web page, so that both read the same maths.
 pub(crate) fn events(markdown: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    Parser::new_ext(markdown, markdown_options())
+    let events = Parser::new_ext(markdown, markdown_options())
         .into_offset_iter()
         .map(|(event, range)| match event {
             // pulldown-cmark closes a formula at a dollar sign before a digit, which reads two
@@ -1099,7 +1108,121 @@ pub(crate) fn events(markdown: &str) -> impl Iterator<Item = (Event<'_>, Range<u
                 (Event::Text(markdown[range.clone()].into()), range)
             }
             event => (event, range),
+        });
+    with_heading_anchors(events)
+}
+
+/// Sets the id of each heading start to its anchor, so that both views follow one `#link` to one
+/// heading.
+fn with_heading_anchors<'a>(
+    mut events: impl Iterator<Item = (Event<'a>, Range<usize>)>,
+) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
+    let mut anchors = HeadingAnchors::default();
+    let mut held = VecDeque::new();
+    std::iter::from_fn(move || {
+        if let Some(next) = held.pop_front() {
+            return Some(next);
+        }
+        let (event, range) = events.next()?;
+        anchors.note(&event);
+        if !matches!(event, Event::Start(Tag::Heading { .. })) {
+            return Some((event, range));
+        }
+        let mut text = String::new();
+        held.push_back((event, range));
+        for (event, range) in events.by_ref() {
+            anchors.note(&event);
+            let ends = matches!(event, Event::End(TagEnd::Heading(_)));
+            if let Some(part) = anchors.text_of(&event) {
+                text.push_str(&part);
+            }
+            held.push_back((event, range));
+            if ends {
+                break;
+            }
+        }
+        let anchor = anchors.take(&text);
+        if let Some((Event::Start(Tag::Heading { id, .. }), _)) = held.front_mut() {
+            *id = Some(anchor.into());
+        }
+        held.pop_front()
+    })
+}
+
+/// The anchors given so far, and the footnote labels in the order the text first refers to them.
+#[derive(Default)]
+struct HeadingAnchors {
+    /// Each anchor given, with the last suffix tried for it.
+    given: HashMap<String, usize>,
+    footnotes: Vec<String>,
+    in_footnote: bool,
+}
+
+impl HeadingAnchors {
+    /// Counts footnote references outside a footnote, because the terminal page numbers the notes
+    /// by those alone.
+    fn note(&mut self, event: &Event<'_>) {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(_)) => self.in_footnote = true,
+            Event::End(TagEnd::FootnoteDefinition) => self.in_footnote = false,
+            Event::FootnoteReference(label)
+                if !self.in_footnote && !self.footnotes.iter().any(|known| known == &**label) =>
+            {
+                self.footnotes.push(label.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// The part of a heading's anchor text that `event` gives. An HTML tag gives none, because it
+    /// is markup and not text.
+    fn text_of<'e>(&self, event: &'e Event<'_>) -> Option<Cow<'e, str>> {
+        match event {
+            Event::Text(text) | Event::Code(text) => Some(Cow::Borrowed(text)),
+            Event::InlineMath(latex) | Event::DisplayMath(latex) => {
+                Some(Cow::Owned(to_unicode(latex)))
+            }
+            Event::FootnoteReference(label) => {
+                let index = self.footnotes.iter().position(|known| known == &**label)?;
+                Some(Cow::Owned(superscript(index + 1)))
+            }
+            Event::SoftBreak => Some(Cow::Borrowed(" ")),
+            _ => None,
+        }
+    }
+
+    /// The anchor for a heading with `text`, with the first free suffix when another heading has
+    /// it.
+    fn take(&mut self, text: &str) -> String {
+        let base = heading_anchor(text);
+        let mut anchor = base.clone();
+        if let Some(&last) = self.given.get(&base) {
+            let mut suffix = last;
+            loop {
+                suffix += 1;
+                anchor = format!("{base}-{suffix}");
+                if !self.given.contains_key(&anchor) {
+                    break;
+                }
+            }
+            self.given.insert(base, suffix);
+        }
+        self.given.insert(anchor.clone(), 0);
+        anchor
+    }
+}
+
+/// The anchor GitHub gives a heading: lower case, spaces as hyphens, and punctuation left out.
+fn heading_anchor(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter_map(|letter| match letter {
+            ' ' | '-' => Some('-'),
+            '_' => Some('_'),
+            letter if letter.is_alphanumeric() => Some(letter),
+            _ => None,
         })
+        .collect()
 }
 
 fn closes_before_digit(markdown: &str, range: &Range<usize>) -> bool {

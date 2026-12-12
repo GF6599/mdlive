@@ -655,6 +655,38 @@ fn serves_again_after_running_out_of_file_descriptors() {
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
 
+/// Gives a heading with maths, inline HTML or a footnote reference the anchor that the terminal
+/// view follows, and a repeated heading the next free suffix.
+///
+/// Why it matters: a `#link` written for one view must reach the same heading in the other.
+#[test]
+fn gives_each_heading_the_anchor_the_terminal_view_follows() {
+    // Given: a page whose headings hold maths, inline HTML, a footnote reference, and a repeat
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    fs::write(
+        &file,
+        "## Energy $E = mc^2$\n\n## Press <kbd>Ctrl</kbd> now\n\n## Note[^n] here\n\n\
+         ## Intro\n\n## Intro\n\n[^n]: A note.\n",
+    )
+    .unwrap();
+    let server = Server::start(&file);
+
+    // When: a browser asks for the page
+    let (_, body) = server.get("/");
+
+    // Then: each heading has the anchor of its text, and the repeat has a suffix
+    for id in [
+        "energy-e--mc²",
+        "press-ctrl-now",
+        "note¹-here",
+        "intro",
+        "intro-1",
+    ] {
+        assert!(body.contains(&format!("<h2 id=\"{id}\">")), "{id}: {body}");
+    }
+}
+
 /// Sends an event to an open page on each save, while other pages still load.
 ///
 /// Why it matters: the reader on a phone sees each save without a reload, and an event stream
