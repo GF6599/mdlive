@@ -50,6 +50,7 @@ archives:
 
 release:
   draft: true
+  replace_existing_draft: true
   github:
     owner: GF6599
     name: mdlive
