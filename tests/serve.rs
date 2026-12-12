@@ -903,25 +903,52 @@ fn sends_the_agave_font() {
     let (head, _) = server.get("/");
     let (_, css) = server.get("/style.css");
 
-    // Then: the policy lets the page load a font from the server, and the stylesheet names it
+    // Then: the policy lets the page load a font from the server
     let policy = header_value(&head, "content-security-policy").unwrap();
     assert!(policy.contains("font-src 'self'"), "{policy}");
-    let address = css
-        .split("url(\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or_else(|| panic!("no font in {css}"));
+    // And: the stylesheet names a regular and a bold font face
+    let faces: Vec<(&str, &str)> = css
+        .split("@font-face")
+        .skip(1)
+        .map(|rest| {
+            let face = rest.split('}').next().unwrap();
+            let address = face
+                .split("url(\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or_else(|| panic!("no font address in {face}"));
+            let weight = face
+                .split("font-weight:")
+                .nth(1)
+                .and_then(|rest| rest.split(';').next())
+                .unwrap_or_else(|| panic!("no font weight in {face}"))
+                .trim();
+            (weight, address)
+        })
+        .collect();
+    let mut weights: Vec<&str> = faces.iter().map(|(weight, _)| *weight).collect();
+    weights.sort_unstable();
+    assert_eq!(weights, ["400", "700"], "{css}");
 
-    // When: the browser asks for that font
-    let (head, font) = server.get_bytes(address, "");
+    for (weight, address) in faces {
+        // When: the browser asks for the font of that face
+        let (head, font) = server.get_bytes(address, "");
 
-    // Then: it is a TrueType font
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert_eq!(
-        header_value(&head, "content-type").as_deref(),
-        Some("font/ttf")
-    );
-    assert!(font.starts_with(&[0x00, 0x01, 0x00, 0x00]), "{head}");
+        // Then: it is a TrueType font
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "{weight} {address}: {head}"
+        );
+        assert_eq!(
+            header_value(&head, "content-type").as_deref(),
+            Some("font/ttf"),
+            "{weight} {address}"
+        );
+        assert!(
+            font.starts_with(&[0x00, 0x01, 0x00, 0x00]),
+            "{weight} {address}: {head}"
+        );
+    }
 }
 
 /// Aligns each table column by a class, because the policy refuses a style attribute.
