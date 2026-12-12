@@ -606,6 +606,7 @@ impl Viewer {
 
     /// Shows new file contents, keeping the reader under the same heading.
     pub fn reload(&mut self, markdown: &str) {
+        self.pictures.refresh_pixels();
         self.error = None;
         self.marked_link = None;
         self.marked_picture = None;
