@@ -896,13 +896,13 @@ impl Viewer {
     /// end it, and names the outcome in the status line.
     fn copy(&mut self, selection: Selection) {
         let (first, last) = selection.lines();
-        let range = self.document.source_lines_of(first, last);
-        let lines: Vec<&str> = self
-            .markdown
-            .lines()
-            .skip(range.start)
-            .take(range.len())
-            .collect();
+        let source: Vec<_> = self.markdown.lines().collect();
+        let mut lines = Vec::new();
+        for range in self.document.source_ranges(first, last) {
+            if let Some(block) = source.get(range.start..range.end.min(source.len())) {
+                lines.extend_from_slice(block);
+            }
+        }
         let count = lines
             .iter()
             .rposition(|line| !line.trim().is_empty())

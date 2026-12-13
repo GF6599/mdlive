@@ -323,3 +323,26 @@ fn starts_a_drag_below_a_short_page_at_its_last_line() {
     // Then: the whole page is copied
     assert_eq!(*copies.borrow(), ["alpha\n\nbeta"]);
 }
+
+/// Copies a footnote from its original definition.
+/// Given a footnote followed by a hidden comment and another paragraph,
+/// when the reader copies the rendered note,
+/// then the clipboard holds only its Markdown definition.
+/// Why it matters: a note can move past unrelated source when drawn at the end.
+#[test]
+fn copies_a_footnote_defined_before_the_last_paragraph() {
+    // Given: the note appears below a paragraph that follows its definition in the source.
+    let (mut viewer, copies) = viewer(
+        "First[^a].\n\n[^a]: original note\n\n<!-- private annotation -->\n\nLast paragraph.\n",
+    );
+    let screen = draw(&mut viewer);
+    let note = (0..PAGE_ROWS)
+        .find(|&y| row(&screen, y).contains("original note"))
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, note * 2 + 3)).unwrap();
+    terminal.draw(|frame| viewer.draw(frame)).unwrap();
+    // When: the reader selects the note at the middle of the screen and copies it.
+    type_keys(&mut viewer, "Vy");
+    // Then:
+    assert_eq!(*copies.borrow(), ["[^a]: original note"]);
+}

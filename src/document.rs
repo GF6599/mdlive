@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
 use pulldown_cmark::{
@@ -48,6 +48,9 @@ pub struct Document {
     /// The source line each screen line came from. A blank line between blocks takes the
     /// source line of the block above it, so a position never anchors to a gap.
     sources: Vec<usize>,
+    /// First screen row of each block, keyed by source line because notes render in reading order.
+    /// A boundary without a row ends a footnote before any following hidden source.
+    source_rows: BTreeMap<usize, Option<usize>>,
     headings: Vec<Heading>,
     /// The first screen line after each blank line between blocks, and the first line of the page.
     /// A tight list has no blank line between its items, so it is one block, as in vim.
@@ -216,26 +219,38 @@ impl Document {
         previous(self.blocks.iter().copied(), before)
     }
 
-    /// The source lines behind the screen lines `first` to `last`: from the start of the block
-    /// that holds `first` up to the next block after `last`, or to the end of the source.
-    pub fn source_lines_of(&self, first: usize, last: usize) -> Range<usize> {
-        let start = self.source_line_at(first);
-        let last_block = self.source_line_at(last);
-        let end = self
-            .sources
-            .iter()
-            .skip(last)
-            .find(|&&line| line > last_block)
-            .copied()
-            .unwrap_or(usize::MAX);
-        start..end
+    /// Source blocks in screen order. Wrapped rows of one block contribute its source once.
+    pub fn source_ranges(&self, first: usize, last: usize) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut previous = None;
+        for &start in self.sources.iter().take(last.saturating_add(1)).skip(first) {
+            if previous != Some(start) {
+                let end = self
+                    .source_rows
+                    .range((start + 1)..)
+                    .next()
+                    .map_or(usize::MAX, |(&line, _)| line);
+                ranges.push(start..end);
+                previous = Some(start);
+            }
+        }
+        ranges
     }
 
-    /// The first screen line of the block that holds `source_line`.
+    /// The first screen line of the block that holds `source_line`. A hidden line after the end of
+    /// a footnote belongs to no block, so it goes to the next block shown.
     pub fn screen_line_of(&self, source_line: usize) -> usize {
-        let after = self.sources.partition_point(|&line| line <= source_line);
-        let block = self.sources[..after].last().copied().unwrap_or(0);
-        self.sources.partition_point(|&line| line < block)
+        let mut before = self.source_rows.range(..=source_line).rev();
+        let row = match before.next() {
+            Some((_, None)) => self
+                .source_rows
+                .range(source_line..)
+                .find_map(|(_, row)| *row)
+                .or_else(|| before.find_map(|(_, row)| *row)),
+            Some((_, Some(row))) => Some(*row),
+            None => None,
+        };
+        row.unwrap_or(0)
     }
 }
 
@@ -279,7 +294,7 @@ enum Block {
     },
 }
 
-type Footnote = (String, Vec<(Event<'static>, Range<usize>)>);
+type Footnote = (String, usize, Vec<(Event<'static>, Range<usize>)>);
 
 struct Builder<'a> {
     width: usize,
@@ -351,12 +366,21 @@ impl<'a> Builder<'a> {
         for (event, range) in events(markdown) {
             match (event, &mut footnote) {
                 (Event::Start(Tag::FootnoteDefinition(label)), _) => {
-                    footnote = Some((label.to_string(), Vec::new()));
+                    let end = self.source_line(range.end.saturating_sub(1)) + 1;
+                    self.document.source_rows.entry(end).or_default();
+                    footnote = Some((label.to_string(), range.start, Vec::new()));
                 }
                 (Event::End(TagEnd::FootnoteDefinition), _) => {
                     self.footnotes.extend(footnote.take());
                 }
-                (event, Some((_, events))) => events.push((event.into_static(), range)),
+                (event, Some((_, definition, events))) => {
+                    let start = if events.is_empty() {
+                        *definition
+                    } else {
+                        range.start
+                    };
+                    events.push((event.into_static(), start..range.end));
+                }
                 (event, None) => self.event(event, range),
             }
         }
@@ -385,14 +409,16 @@ impl<'a> Builder<'a> {
             return;
         }
         let mut notes = std::mem::take(&mut self.footnotes);
-        notes.sort_by_key(|(label, _)| {
+        notes.sort_by_key(|(label, _, _)| {
             self.footnote_order
                 .iter()
                 .position(|known| known == label)
                 .unwrap_or(usize::MAX)
         });
-        self.event(Event::Rule, 0..0);
-        for (label, events) in notes {
+        let last = self.document.sources.last().copied().unwrap_or(0);
+        let offset = self.line_starts[last];
+        self.event(Event::Rule, offset..offset);
+        for (label, _, events) in notes {
             let number = self.footnote_number(&label);
             self.containers.push(Container::Item {
                 marker: format!("{number}. "),
@@ -1051,9 +1077,12 @@ impl<'a> Builder<'a> {
             }
         }
         spans.extend(content);
-        // The notes sit at the end of the page but may be defined anywhere, and a source line
-        // that steps back would break the search that maps source lines to screen lines.
-        let source = source.max(self.document.sources.last().copied().unwrap_or(0));
+        let row = self.document.lines.len();
+        self.document
+            .source_rows
+            .entry(source)
+            .or_default()
+            .get_or_insert(row);
         if std::mem::take(&mut self.starts_block) {
             self.document.blocks.push(self.document.len());
         }

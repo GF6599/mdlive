@@ -451,6 +451,24 @@ fn goes_to_the_top_the_end_or_a_source_line() {
     assert_eq!(body(&draw(&mut list, 30, 12))[0], " • item 7");
 }
 
+/// Goes to the next shown block for a hidden source line after a footnote.
+/// Given a hidden comment between a footnote definition and a paragraph,
+/// when the reader goes to the source line of that comment,
+/// then the paragraph after it is at the top.
+/// Why it matters: the note shows at the end of the page, far from the line the reader asked for.
+#[test]
+fn goes_to_the_paragraph_after_a_hidden_line_that_follows_a_footnote() {
+    // Given: the comment is on source line 5, and the paragraphs follow it
+    let paragraphs: String = (1..=10).map(|n| format!("paragraph {n}\n\n")).collect();
+    let markdown = format!("First[^a].\n\n[^a]: note\n\n<!-- hidden -->\n\n{paragraphs}");
+    let mut viewer = Viewer::new("doc.md", &markdown);
+    draw(&mut viewer, 30, 6);
+    // When:
+    type_keys(&mut viewer, "5G");
+    // Then:
+    assert_eq!(body(&draw(&mut viewer, 30, 6))[0], " paragraph 1");
+}
+
 /// Keys typed toward a command show in the status line, and Escape clears them before it quits.
 ///
 /// Why it matters: a pending count that the reader cannot see changes the next motion by surprise,
