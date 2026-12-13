@@ -91,18 +91,12 @@ impl OpenFileWatch {
     /// Watches `path` from now on. On an error the watch stays on the file it had.
     pub fn follow(&mut self, path: &Path) -> notify::Result<()> {
         if self.path.as_deref() != Some(path) {
-            self._watch = Some(watch_shared(path, self.debounce, &self.on_change)?);
+            let on_change = Arc::clone(&self.on_change);
+            self._watch = Some(watch_file(path, self.debounce, move |change| {
+                on_change(change)
+            })?);
             self.path = Some(path.to_path_buf());
         }
         Ok(())
     }
-}
-
-fn watch_shared(
-    path: &Path,
-    debounce: Duration,
-    on_change: &Arc<dyn Fn(Result<(), String>) + Send + Sync>,
-) -> notify::Result<FileWatch> {
-    let on_change = Arc::clone(on_change);
-    watch_file(path, debounce, move |change| on_change(change))
 }
