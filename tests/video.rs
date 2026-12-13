@@ -287,3 +287,35 @@ fn pauses_and_plays_a_video_with_space() {
     // Then: the blue part shows
     assert_eq!(view_colour(&mut viewer), "blue");
 }
+
+/// Reads a replacement video when the reader returns to its page.
+/// Given an unfinished clip whose preview failed,
+/// when a valid clip with the same timestamp replaces it while the page is closed,
+/// then the page shows the replacement's first frame.
+/// Why it matters: an obsolete error can hide a playable recording.
+#[test]
+fn reads_a_replaced_video_after_leaving_its_page() {
+    // Given: a failed preview and a replacement with the same modification time.
+    let dir = tempfile::tempdir().unwrap();
+    let Some(replacement) = red_clip(dir.path(), "replacement.mp4") else {
+        return;
+    };
+    let clip = dir.path().join("clip.mp4");
+    std::fs::write(&clip, b"unfinished").unwrap();
+    let modified = clip.metadata().unwrap().modified().unwrap();
+    let markdown = "intro\n\n![clip](clip.mp4)\n";
+    let mut viewer = viewer(dir.path(), markdown);
+    assert!(!shows_red(&draw(&mut viewer)));
+
+    // When: the reader leaves the page, replaces the clip and returns.
+    viewer.reload("another page");
+    std::fs::rename(replacement, &clip).unwrap();
+    std::fs::File::open(&clip)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    viewer.reload(markdown);
+
+    // Then:
+    assert!(shows_red(&draw(&mut viewer)));
+}

@@ -54,9 +54,16 @@ struct Held {
     sent: Result<(u32, u32), String>,
 }
 
-/// The size of each video by its path and the time it was last written, because the page is laid
-/// out again on each fold, resize and panel, and each answer costs a run of ffmpeg.
-type VideoSizes = HashMap<(PathBuf, SystemTime), Result<(u32, u32), String>>;
+/// The size of a video at the time it was last written, because the page is laid out again on each
+/// fold, resize and panel, and each answer costs a run of ffmpeg. `on_page` marks a video the
+/// latest layout asked for, so that a video without a preview keeps its answer while its page is
+/// open.
+#[derive(Debug)]
+struct VideoSize {
+    modified: SystemTime,
+    size: Result<(u32, u32), String>,
+    on_page: bool,
+}
 
 /// The modified time and the size of a picture file.
 type Stamp = (SystemTime, u64);
@@ -80,7 +87,7 @@ pub struct Pictures {
     /// next frame.
     commands: String,
     ffmpeg: Option<PathBuf>,
-    video_sizes: RefCell<VideoSizes>,
+    video_sizes: RefCell<HashMap<PathBuf, VideoSize>>,
     /// The stamp of each picture file at its first read, taken before the read, so that a file
     /// written during or after any read of it no longer matches.
     stamps: HashMap<PathBuf, Stamp>,
@@ -528,19 +535,52 @@ impl Pictures {
         let written = std::fs::metadata(path)
             .and_then(|file| file.modified())
             .map_err(|error| format!("cannot read: {error}"))?;
-        let key = (path.clone(), written);
-        if let Some(size) = self.video_sizes.borrow().get(&key) {
-            return size.clone();
+        let mut sizes = self.video_sizes.borrow_mut();
+        if let Some(cached) = sizes.get_mut(path)
+            && cached.modified == written
+        {
+            cached.on_page = true;
+            return cached.size.clone();
         }
         let size = video::first_frame(self.ffmpeg.as_deref(), path)
             .map(|frame| (frame.width(), frame.height()));
-        self.video_sizes.borrow_mut().insert(key, size.clone());
+        sizes.insert(
+            path.clone(),
+            VideoSize {
+                modified: written,
+                size: size.clone(),
+                on_page: true,
+            },
+        );
         size
     }
 
+    pub fn begin_layout(&mut self) {
+        for cached in self.video_sizes.get_mut().values_mut() {
+            cached.on_page = false;
+        }
+    }
+
     /// Forgets the pictures a page no longer shows at these sizes.
-    pub fn keep_only<'a>(&mut self, shown: impl Iterator<Item = &'a Placed>) {
+    pub fn keep_only<'a>(
+        &mut self,
+        shown: impl Iterator<Item = &'a Placed>,
+        open: Option<&'a Source>,
+    ) {
         let shown: HashSet<&Placed> = shown.collect();
+        let files: HashSet<_> = shown
+            .iter()
+            .map(|placed| &placed.source)
+            .chain(open)
+            .filter_map(|source| match source {
+                Source::File(path) => Some(path),
+                Source::Svg(_) => None,
+            })
+            .collect();
+        self.stamps.retain(|path, _| files.contains(path));
+        self.video_sizes
+            .get_mut()
+            .retain(|path, cached| cached.on_page || files.contains(path));
         self.loaded.retain(|placed, _| shown.contains(placed));
         self.pixels.retain(|placed, _| shown.contains(placed));
     }

@@ -617,6 +617,7 @@ impl Viewer {
 
     /// Lays the page out at `width`, and lets go of the pictures it no longer shows at their size.
     fn render(&mut self, width: usize) {
+        self.pictures.begin_layout();
         self.document = Document::render(
             &self.markdown,
             width,
@@ -626,12 +627,17 @@ impl Viewer {
             self.palette,
         );
         self.diagrams.forget_unused();
+        self.keep_page_pictures();
+    }
+
+    fn keep_page_pictures(&mut self) {
         let placed = self
             .document
             .pictures()
             .iter()
             .map(|picture| &picture.placed);
-        self.pictures.keep_only(placed);
+        self.pictures
+            .keep_only(placed, self.picture_view.as_ref().map(|view| &view.source));
     }
 
     /// Renders the page again, keeping the reader under the same heading.
@@ -1376,6 +1382,7 @@ impl Viewer {
     fn close_picture(&mut self) {
         self.picture_view = None;
         self.pictures.close_view();
+        self.keep_page_pictures();
         self.keys.focus = Focus::Page;
     }
 
