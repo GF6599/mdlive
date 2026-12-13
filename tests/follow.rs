@@ -335,3 +335,25 @@ fn follows_a_clicked_link() {
     // Then: the other page opens
     assert_eq!(row(&draw(&mut viewer), 0), " Other");
 }
+
+/// Opens a local page whose URL encodes a space and a number sign.
+/// Given a file with both characters in its name,
+/// when the reader follows a link to its heading,
+/// then the viewer opens that file and shows its heading.
+/// Why it matters: splitting a decoded URL can turn part of the filename into a fragment.
+#[test]
+fn follows_an_encoded_filename() {
+    // Given:
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("my #notes.md");
+    write(&target, "# Notes\n");
+    let mut viewer = Viewer::new("page.md", "[notes](my%20%23notes.md#notes)")
+        .with_path(&dir.path().join("page.md"));
+    draw(&mut viewer);
+    // When:
+    type_keys(&mut viewer, "]l");
+    press(&mut viewer, KeyCode::Enter);
+    // Then:
+    assert_eq!(viewer.path(), Some(target.as_path()));
+    assert!(row(&draw(&mut viewer), 0).contains("Notes"));
+}
