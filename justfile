@@ -30,6 +30,7 @@ fmt:
 # Run the full test suite
 [group('dev')]
 test:
+    node --test tests/live.test.mjs
     cargo test --locked --all-targets
 
 # Pinned, so a newer cargo-deny cannot change the verdict on one machine.
