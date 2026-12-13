@@ -35,19 +35,15 @@ pub(super) fn stylesheet(palette: &Palette) -> String {
     let colours = [
         ("base", palette.base),
         ("surface", palette.surface),
-        ("overlay", palette.overlay),
         ("muted", palette.muted),
         ("subtle", palette.subtle),
         ("text", palette.text),
-        ("love", palette.love),
         ("gold", palette.gold),
         ("rose", palette.rose),
         ("pine", palette.pine),
         ("foam", palette.foam),
         ("iris", palette.iris),
-        ("leaf", palette.leaf),
         ("highlight-med", palette.highlight_med),
-        ("highlight-high", palette.highlight_high),
     ];
     let mut css = String::from(":root {\n");
     for (name, colour) in colours {
