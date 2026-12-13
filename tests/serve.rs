@@ -18,7 +18,7 @@ impl Server {
     fn start(file: &Path) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mdlive"));
         command.args(["--serve", "--port", "0"]).arg(file);
-        Self::spawn(command.stderr(Stdio::null()))
+        Self::spawn(&mut command).0
     }
 
     /// Runs the server with `config_home` as its config folder.
@@ -28,7 +28,7 @@ impl Server {
             .args(["--serve", "--port", "0"])
             .arg(file)
             .env("XDG_CONFIG_HOME", config_home);
-        Self::spawn(command.stderr(Stdio::null()))
+        Self::spawn(&mut command).0
     }
 
     /// Runs the server under a limit of open file descriptors, with its stderr on a pipe.
@@ -39,12 +39,10 @@ impl Server {
             .arg(env!("CARGO_BIN_EXE_mdlive"))
             .arg(limit.to_string())
             .arg(file);
-        let mut server = Self::spawn(command.stderr(Stdio::piped()));
-        let stderr = server.child.stderr.take().unwrap();
-        (server, BufReader::new(stderr))
+        Self::spawn(&mut command)
     }
 
-    fn spawn(command: &mut Command) -> Self {
+    fn spawn(command: &mut Command) -> (Self, BufReader<ChildStderr>) {
         // A config folder that does not exist gives the default theme, whatever the machine holds.
         if !command
             .get_envs()
@@ -52,9 +50,21 @@ impl Server {
         {
             command.env("XDG_CONFIG_HOME", "/nonexistent/mdlive-test-config");
         }
-        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let stdout = child.stdout.take().unwrap();
-        let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
+        let Some(line) = BufReader::new(stdout).lines().next() else {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "server exited before announcing its address ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let line = line.unwrap();
         let address = line
             .split("http://")
             .nth(1)
@@ -66,7 +76,8 @@ impl Server {
             .unwrap()
             .parse()
             .unwrap();
-        Server { child, port }
+        let stderr = child.stderr.take().unwrap();
+        (Server { child, port }, BufReader::new(stderr))
     }
 
     fn get(&self, target: &str) -> (String, String) {
