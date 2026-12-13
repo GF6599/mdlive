@@ -1844,3 +1844,26 @@ fn stops_a_burst_of_keys_at_the_key_that_leaves_the_page() {
     assert!(matches!(flow, Some(Flow::Quit)));
     assert_eq!(queued.len(), 1);
 }
+
+/// Highlights a word after a joined emoji.
+/// Given a word after one wide grapheme,
+/// when the reader searches for the word,
+/// then the highlight covers exactly its letters.
+/// Why it matters: the character widths in an emoji sequence exceed its screen width.
+#[test]
+fn highlights_the_word_after_a_joined_emoji() {
+    // Given:
+    let mut viewer = Viewer::new("page.md", "👩‍💻 target");
+    draw(&mut viewer, 60, 12);
+    // When:
+    type_keys(&mut viewer, "/target");
+    press(&mut viewer, KeyCode::Enter);
+    // Then:
+    let screen = draw(&mut viewer, 60, 12);
+    let marked: String = (0..screen.area.width)
+        .map(|x| &screen[(x, 0)])
+        .filter(|cell| Some(cell.bg) == theme::ROSE_PINE.search_current().bg)
+        .map(|cell| cell.symbol())
+        .collect();
+    assert_eq!(marked, "target");
+}

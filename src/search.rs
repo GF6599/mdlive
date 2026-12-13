@@ -1,5 +1,6 @@
 use ratatui::text::Line;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// A place a pattern matched on screen, in display columns of its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,24 +28,24 @@ pub fn find_all(lines: &[Line], pattern: &str) -> Vec<Match> {
     let mut matches = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let mut column = 0;
-        let cells: Vec<(char, usize)> = line
-            .spans
-            .iter()
-            .flat_map(|span| span.content.chars())
-            .map(|c| {
-                let at = column;
-                column += c.width().unwrap_or(0);
-                (c, at)
-            })
-            .collect();
+        let mut cells = Vec::new();
+        for span in &line.spans {
+            for grapheme in span.content.graphemes(true) {
+                let end = column + grapheme.width();
+                cells.extend(grapheme.chars().map(|c| (c, column, end)));
+                column = end;
+            }
+        }
         let mut start = 0;
         while start + needle.len() <= cells.len() {
             let window = &cells[start..start + needle.len()];
-            if window.iter().zip(&needle).all(|(&(c, _), &n)| same(c, n)) {
+            if window
+                .iter()
+                .zip(&needle)
+                .all(|(&(c, _, _), &n)| same(c, n))
+            {
                 let first = window[0].1;
-                let end = cells
-                    .get(start + needle.len())
-                    .map_or(column, |&(_, at)| at);
+                let end = window[needle.len() - 1].2;
                 matches.push(Match {
                     line: index,
                     column: first,
