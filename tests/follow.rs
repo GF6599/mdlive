@@ -59,6 +59,35 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+/// Stops counted link navigation at the ends of a page.
+/// Given two links on the page,
+/// when the reader uses the largest count in either direction,
+/// then the viewer promptly marks the last link and the first link.
+/// Why it matters: a count can vastly exceed the number of links.
+#[test]
+fn large_counts_stop_at_the_first_and_last_link() {
+    // Given:
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut viewer = Viewer::new("notes.md", "[first](#one) [last](#two)");
+        draw(&mut viewer);
+        // When:
+        let count = usize::MAX;
+        type_keys(&mut viewer, &format!("{count}]l"));
+        let last = selected(&draw(&mut viewer));
+        type_keys(&mut viewer, &format!("{count}[l"));
+        let first = selected(&draw(&mut viewer));
+        let _ = send.send((last, first));
+    });
+    // Then:
+    assert_eq!(
+        receive
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap(),
+        ("last".to_owned(), "first".to_owned())
+    );
+}
+
 /// ]l and [l mark each link in turn, and Enter follows the marked one: a web link goes to the
 /// system opener, a page link opens the page at its heading, a heading link jumps on the page, and
 /// any other address is refused.

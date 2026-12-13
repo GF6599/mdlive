@@ -686,10 +686,10 @@ impl Viewer {
                     return Flow::Quit;
                 }
             }
-            Command::NextLink(times) => (0..times).for_each(|_| self.step_link(true)),
-            Command::PreviousLink(times) => (0..times).for_each(|_| self.step_link(false)),
-            Command::NextPicture(times) => (0..times).for_each(|_| self.step_picture(true)),
-            Command::PreviousPicture(times) => (0..times).for_each(|_| self.step_picture(false)),
+            Command::NextLink(times) => self.step_link(true, times),
+            Command::PreviousLink(times) => self.step_link(false, times),
+            Command::NextPicture(times) => self.step_picture(true, times),
+            Command::PreviousPicture(times) => self.step_picture(false, times),
             Command::OpenMark => match self.marked_picture {
                 Some(index) => self.open_picture(index),
                 None => self.follow_marked_link(),
@@ -1270,7 +1270,7 @@ impl Viewer {
 
     /// Marks the link after the marked one, or before it when not `forward`. With no marked link
     /// on screen, it marks the first link from the top of the screen, or the last from its bottom.
-    fn step_link(&mut self, forward: bool) {
+    fn step_link(&mut self, forward: bool, times: usize) {
         let links = self.document.links();
         let bottom = self.top + self.page;
         let on_screen = |line: usize| (self.top..bottom).contains(&line);
@@ -1285,16 +1285,15 @@ impl Viewer {
                 .iter()
                 .any(|link| link.url == *marked && on_screen(link.line))
         });
-        let next = match (
-            marked.and_then(|marked| stops.iter().position(|(url, _)| *url == marked)),
-            forward,
-        ) {
-            (Some(at), true) => stops.get(at + 1).or(stops.get(at)),
-            (Some(at), false) => stops.get(at.saturating_sub(1)),
-            (None, true) => stops.iter().find(|(_, line)| *line >= self.top),
-            (None, false) => stops.iter().rev().find(|(_, line)| *line < bottom),
-        };
-        let Some(&(url, line)) = next else {
+        let current = marked.and_then(|marked| stops.iter().position(|(url, _)| *url == marked));
+        let index = counted_mark(current, stops.len(), forward, times, || {
+            if forward {
+                stops.iter().position(|(_, line)| *line >= self.top)
+            } else {
+                stops.iter().rposition(|(_, line)| *line < bottom)
+            }
+        });
+        let Some(&(url, line)) = index.and_then(|at| stops.get(at)) else {
             return;
         };
         self.marked_link = Some(url);
@@ -1308,7 +1307,7 @@ impl Viewer {
 
     /// Marks the picture after the marked one, or before it when not `forward`, the way
     /// `step_link` marks links.
-    fn step_picture(&mut self, forward: bool) {
+    fn step_picture(&mut self, forward: bool, times: usize) {
         let pictures = self.document.pictures();
         let bottom = self.top + self.page;
         let marked = self.marked_picture.filter(|marked| {
@@ -1316,13 +1315,13 @@ impl Viewer {
                 picture.line < bottom && picture.line + usize::from(picture.placed.rows) > self.top
             })
         });
-        let next = match (marked, forward) {
-            (Some(at), true) => Some((at + 1).min(pictures.len() - 1)),
-            (Some(at), false) => Some(at.saturating_sub(1)),
-            (None, true) => pictures.iter().position(|picture| picture.line >= self.top),
-            (None, false) => pictures.iter().rposition(|picture| picture.line < bottom),
-        };
-        let Some(index) = next else {
+        let Some(index) = counted_mark(marked, pictures.len(), forward, times, || {
+            if forward {
+                pictures.iter().position(|picture| picture.line >= self.top)
+            } else {
+                pictures.iter().rposition(|picture| picture.line < bottom)
+            }
+        }) else {
             return;
         };
         let line = pictures[index].line;
@@ -1590,6 +1589,24 @@ impl Viewer {
         }
         (self.top + self.page).min(len) * 100 / len
     }
+}
+
+fn counted_mark(
+    current: Option<usize>,
+    len: usize,
+    forward: bool,
+    times: usize,
+    first: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    let (at, steps) = match current {
+        Some(at) => (at, times),
+        None => (first()?, times.saturating_sub(1)),
+    };
+    Some(if forward {
+        at.saturating_add(steps).min(len.saturating_sub(1))
+    } else {
+        at.saturating_sub(steps)
+    })
 }
 
 /// Moves the help screen for a movement command. Quit and the help keys close it, and every other
