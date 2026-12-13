@@ -25,7 +25,9 @@ mod web;
 mod which_key;
 mod wrap;
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1440,10 +1442,19 @@ impl Viewer {
         }
         let (target, anchor) = url.split_once('#').unwrap_or((&url, ""));
         let folder = self.path.as_deref().map_or(Path::new("."), folder_of);
-        let path = folder.join(target);
-        let with_extension = path.with_extension("md");
-        let file = [path, with_extension]
+        let decoded = hyperlink::percent_decode(target);
+        let literal = OsStr::new(target);
+        let file = decoded
+            .as_deref()
+            .map(OsStr::from_bytes)
+            .filter(|name| *name != literal)
             .into_iter()
+            .chain([literal])
+            .flat_map(|name| {
+                let path = folder.join(name);
+                let with_extension = path.with_extension("md");
+                [path, with_extension]
+            })
             .find(|file| file.is_file());
         let Some(file) = file else {
             self.show_error(&format!("not found: {target}"));

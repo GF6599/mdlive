@@ -13,6 +13,7 @@ use pulldown_cmark::Event;
 use rustix::fs::{Mode, OFlags, openat};
 
 use super::{reference, web_events};
+use crate::hyperlink::percent_decode;
 use crate::pictures::find_on_site;
 use crate::tree::is_markdown;
 use crate::video::video_type;
@@ -292,26 +293,4 @@ fn picture_type(path: &Path) -> Option<&'static str> {
         .iter()
         .find(|(picture, _)| extension.eq_ignore_ascii_case(picture))
         .map(|&(_, kind)| kind)
-}
-
-/// `None` for a `%` that two hex digits do not follow, which no browser sends.
-fn percent_decode(text: &str) -> Option<Vec<u8>> {
-    let mut bytes = text.bytes();
-    let mut decoded = Vec::with_capacity(text.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = hex_digit(bytes.next()?)?;
-            let low = hex_digit(bytes.next()?)?;
-            decoded.push(high << 4 | low);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    Some(decoded)
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    char::from(byte)
-        .to_digit(16)
-        .and_then(|digit| u8::try_from(digit).ok())
 }
