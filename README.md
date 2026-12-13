@@ -86,6 +86,8 @@ The themes are `rose-pine`, which is the default, `catppuccin-mocha`, `tokyo-nig
 
 ## Development
 
+The gate needs Node.js for the browser reload test, and CI runs it on Node.js 24. The test uses the built-in Node.js test runner, so it needs no package install.
+
 ```sh
 just          # list every recipe
 just tools    # install cargo-deny once, at the version the gate uses
