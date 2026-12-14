@@ -100,8 +100,11 @@ a img { cursor: pointer; }
 }
 /* Auto margins centre the picture and fall to zero when it is wider, so it scrolls from its edge. */
 .picture-view .stage { flex: 1; min-height: 0; display: flex; overflow: auto; padding: 0 1rem; }
-.picture-view .stage img { margin: auto; max-height: 100%; cursor: default; }
+.picture-view .stage img { margin: auto; max-height: 100%; cursor: zoom-in; }
+.picture-view.actual .stage img { max-width: none; max-height: none; cursor: zoom-out; }
 .picture-view p { margin: 0; padding: 0.8rem 1rem 1.2rem; text-align: center; font-size: 0.9rem; }
+.picture-view p::after { content: " · click for actual size"; color: var(--muted); }
+.picture-view.actual p::after { content: " · click to fit"; }
 .picture-view p:empty { display: none; }
 
 blockquote {

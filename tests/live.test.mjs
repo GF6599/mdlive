@@ -190,3 +190,20 @@ test("a save keeps the open picture open on the new page", async () => {
   const view = shownView();
   assert.ok(view.querySelectorAll("p").some(caption => caption.textContent === "After"));
 });
+
+test("a click on the opened picture switches between the window size and its actual size", async () => {
+  // Given: an open picture.
+  const screenshot = picture("http://host/shot.png", "The orbit view");
+  await load(new Element("body", {}, [screenshot]));
+  click(screenshot);
+  const view = shownView();
+  const [large] = view.querySelectorAll("img");
+
+  // When: the reader clicks the opened picture, then clicks it again.
+  click(large);
+  const actual = view.classList.contains("actual");
+  click(large);
+
+  // Then: the first click shows its actual size, the second fits it again, and it stays open.
+  assert.deepEqual([actual, view.classList.contains("actual"), view.open], [true, false, true]);
+});
