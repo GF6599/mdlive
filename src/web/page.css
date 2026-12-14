@@ -71,6 +71,38 @@ pre code { color: var(--text); font-size: 0.85rem; white-space: pre-wrap; }
 .math.display { display: block; white-space: pre; text-align: center; overflow-x: auto; margin: 1.2rem 0; }
 
 img, video { display: block; max-width: 100%; height: auto; margin: 1.6rem auto; }
+img { cursor: zoom-in; }
+a img { cursor: pointer; }
+
+.picture-view {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--base);
+  color: var(--subtle);
+}
+.picture-view[open] { display: flex; flex-direction: column; }
+.picture-view::backdrop { background: transparent; }
+.picture-view button {
+  align-self: flex-end;
+  margin: 0.8rem 1rem;
+  padding: 0.25rem 0.7rem;
+  font: 0.9rem var(--mono);
+  color: var(--subtle);
+  background: none;
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  cursor: pointer;
+}
+/* Auto margins centre the picture and fall to zero when it is wider, so it scrolls from its edge. */
+.picture-view .stage { flex: 1; min-height: 0; display: flex; overflow: auto; padding: 0 1rem; }
+.picture-view .stage img { margin: auto; max-height: 100%; cursor: default; }
+.picture-view p { margin: 0; padding: 0.8rem 1rem 1.2rem; text-align: center; font-size: 0.9rem; }
+.picture-view p:empty { display: none; }
 
 blockquote {
   margin: 1.6rem 0;
