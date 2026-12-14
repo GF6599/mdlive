@@ -42,6 +42,7 @@ function show(picture) {
   const large = document.createElement("img");
   large.src = picture.src;
   large.alt = picture.alt;
+  large.addEventListener("click", () => view.classList.toggle("actual"));
   stage.append(large);
   const caption = document.createElement("p");
   caption.textContent = picture.alt;
